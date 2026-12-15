@@ -24,8 +24,9 @@ export function parseJwtIdentity(token: string | undefined): JwtIdentity {
       return {};
     }
     const auth = payload["https://api.openai.com/auth"];
+    const profile = payload["https://api.openai.com/profile"];
     const identity: JwtIdentity = {
-      email: stringValue(payload.email),
+      email: stringValue(payload.email) ?? (isRecord(profile) ? stringValue(profile.email) : undefined),
     };
     if (isRecord(auth)) {
       identity.accountId = stringValue(auth.chatgpt_account_id);
@@ -41,4 +42,19 @@ export function parseJwtIdentity(token: string | undefined): JwtIdentity {
   } catch {
     return {};
   }
+}
+
+// Identity claims can come from either JWT, but id_token.exp only describes
+// the ID token. It must never drive access-token refresh.
+export function tokenIdentity(accessToken: string, idToken?: string): JwtIdentity {
+  const access = parseJwtIdentity(accessToken);
+  const identity = parseJwtIdentity(idToken);
+  return {
+    accountId: identity.accountId ?? access.accountId,
+    userId: identity.userId ?? access.userId,
+    email: identity.email ?? access.email,
+    planType: identity.planType ?? access.planType,
+    fedramp: identity.fedramp ?? access.fedramp,
+    expiresAt: access.expiresAt,
+  };
 }

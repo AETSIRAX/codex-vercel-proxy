@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { JsonObject } from "../src/types.js";
 
 import {
   isResponseCompletionEvent,
@@ -126,16 +127,16 @@ test("flex_unavailable is a terminal 429 that does not count against the credent
 test("interrupted incomplete responses complete the turn; other reasons are errors", () => {
   const interrupted = {
     type: "response.incomplete",
-    response: { status: "incomplete", incomplete_details: { reason: "interrupted" } },
+    response: { id: "r1", status: "incomplete", incomplete_details: { reason: "interrupted" } },
   };
   const truncated = {
     type: "response.incomplete",
-    response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
+    response: { id: "r1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
   };
 
   assert.equal(responseStreamError(interrupted), undefined);
   assert.equal(isResponseCompletionEvent(interrupted), true);
-  assert.equal(isResponseCompletionEvent({ type: "response.completed", response: {} }), true);
+  assert.equal(isResponseCompletionEvent({ type: "response.completed", response: {} }), false);
   assert.equal(isResponseCompletionEvent(truncated), false);
 
   const error = responseStreamError(truncated);
@@ -161,4 +162,36 @@ test("aggregated replies surface the response headers codex reads", () => {
   assert.equal(headers.get("x-reasoning-included"), "true");
   assert.equal(headers.get("x-request-id"), "req-1");
   assert.equal(headers.has("content-length"), false);
+});
+
+test("SSE retry advice prefers error, then event, then HTTP headers", () => {
+  const event = { type: "error", headers: { "Retry-After": 4 }, error: { code: "route_rate_limit_exceeded" } };
+  const headers = new Headers({ "Retry-After": "8" });
+  assert.equal(responseStreamError(event, headers)?.retryAfterSeconds, 4);
+  assert.equal(responseStreamError({
+    ...event, error: { ...event.error, headers: { "retry-after": "1" } },
+  }, headers)?.retryAfterSeconds, 1);
+  assert.equal(responseStreamError(event)?.credentialFailure, false);
+  assert.equal(responseStreamError({
+    type: "response.failed", response: { error: { code: "api_key_spend_limit_exceeded", type: "usage_limit_reached" } },
+  })?.credentialFailure, false);
+});
+
+test("invalid terminal payloads and filtered results have distinct errors", () => {
+  const usage = { input_tokens: 1, output_tokens: 2, total_tokens: 3 };
+  const invalid: JsonObject[] = [
+    {}, { id: "" }, { id: "r", status: "failed" }, { id: "r", usage: {} },
+    { id: "r", usage: { ...usage, total_tokens: "3" } },
+    { id: "r", usage: { ...usage, codex_rollout_budget_units: -1 } },
+  ];
+  for (const response of invalid) {
+    const event = { type: "response.completed", response };
+    assert.equal(responseStreamError(event)?.code, "bad_upstream_response");
+    assert.equal(isResponseCompletionEvent(event), false);
+  }
+  const filtered = responseStreamError({
+    type: "response.incomplete", response: { id: "r", incomplete_details: { reason: "content_filter" } },
+  });
+  assert.equal(filtered?.code, "content_filter");
+  assert.equal(filtered?.status, 400);
 });

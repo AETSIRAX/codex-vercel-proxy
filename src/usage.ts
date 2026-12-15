@@ -32,6 +32,8 @@ export interface TokenUsage {
   outputTokens: number;
   totalTokens: number;
   cachedTokens: number;
+  cacheWriteTokens: number;
+  codexRolloutBudgetUnits: number;
   reasoningTokens: number;
 }
 
@@ -50,6 +52,8 @@ interface UsageAggregateDbRow {
   output_tokens: number | string | bigint | null;
   total_tokens: number | string | bigint | null;
   cached_tokens: number | string | bigint | null;
+  cache_write_tokens: number | string | bigint | null;
+  codex_rollout_budget_units: number | string | null;
   reasoning_tokens: number | string | bigint | null;
 }
 
@@ -145,6 +149,9 @@ export function extractTokenUsage(response: JsonValue | undefined): TokenUsage {
   const cachedTokens = isRecord(usage.input_tokens_details)
     ? numberValue(usage.input_tokens_details.cached_tokens)
     : undefined;
+  const cacheWriteTokens = isRecord(usage.input_tokens_details)
+    ? numberValue(usage.input_tokens_details.cache_write_tokens)
+    : undefined;
   const reasoningTokens = isRecord(usage.output_tokens_details)
     ? numberValue(usage.output_tokens_details.reasoning_tokens)
     : undefined;
@@ -155,6 +162,8 @@ export function extractTokenUsage(response: JsonValue | undefined): TokenUsage {
     outputTokens,
     totalTokens,
     cachedTokens: cachedTokens ?? 0,
+    cacheWriteTokens: cacheWriteTokens ?? 0,
+    codexRolloutBudgetUnits: numberValue(usage.codex_rollout_budget_units) ?? 0,
     reasoningTokens: reasoningTokens ?? 0,
   };
 }
@@ -187,7 +196,7 @@ export class UsageReporter {
           id, created_at, completed_at, duration_ms, endpoint, model, stream,
           credential_id, client_hash, client_request_id, upstream_response_id,
           status_code, error_code, input_tokens, output_tokens, total_tokens,
-          cached_tokens, reasoning_tokens
+          cached_tokens, reasoning_tokens, cache_write_tokens, codex_rollout_budget_units
         )
         VALUES (
           ${context.id}, ${context.startedAt}, ${completedAt}, ${durationMs},
@@ -195,18 +204,18 @@ export class UsageReporter {
           ${credentialId ?? null}, ${clientHash ?? null}, ${context.clientRequestId ?? null},
           ${upstreamResponseId ?? null}, ${input.statusCode}, ${input.errorCode ?? null},
           ${usage.inputTokens}, ${usage.outputTokens}, ${usage.totalTokens},
-          ${usage.cachedTokens}, ${usage.reasoningTokens}
+          ${usage.cachedTokens}, ${usage.reasoningTokens}, ${usage.cacheWriteTokens}, ${usage.codexRolloutBudgetUnits}
         )
       `;
       await sql`
         INSERT INTO usage_hourly (
           hour_start, endpoint, model, credential_id, client_hash, request_count,
-          input_tokens, output_tokens, total_tokens, cached_tokens, reasoning_tokens
+          input_tokens, output_tokens, total_tokens, cached_tokens, reasoning_tokens, cache_write_tokens, codex_rollout_budget_units
         )
         VALUES (
           ${hourStart}, ${context.endpoint}, ${model ?? ""}, ${credentialId ?? ""},
           ${clientHash ?? ""}, 1, ${usage.inputTokens}, ${usage.outputTokens},
-          ${usage.totalTokens}, ${usage.cachedTokens}, ${usage.reasoningTokens}
+          ${usage.totalTokens}, ${usage.cachedTokens}, ${usage.reasoningTokens}, ${usage.cacheWriteTokens}, ${usage.codexRolloutBudgetUnits}
         )
         ON CONFLICT(hour_start, endpoint, model, credential_id, client_hash) DO UPDATE SET
           request_count = usage_hourly.request_count + 1,
@@ -214,7 +223,9 @@ export class UsageReporter {
           output_tokens = usage_hourly.output_tokens + excluded.output_tokens,
           total_tokens = usage_hourly.total_tokens + excluded.total_tokens,
           cached_tokens = usage_hourly.cached_tokens + excluded.cached_tokens,
-          reasoning_tokens = usage_hourly.reasoning_tokens + excluded.reasoning_tokens
+          reasoning_tokens = usage_hourly.reasoning_tokens + excluded.reasoning_tokens,
+          cache_write_tokens = usage_hourly.cache_write_tokens + excluded.cache_write_tokens,
+          codex_rollout_budget_units = usage_hourly.codex_rollout_budget_units + excluded.codex_rollout_budget_units
       `;
     });
   }
@@ -230,7 +241,9 @@ export class UsageReporter {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(codex_rollout_budget_units), 0) AS codex_rollout_budget_units
           FROM usage_hourly
          WHERE hour_start >= ${from}
            AND hour_start < ${to}
@@ -242,7 +255,9 @@ export class UsageReporter {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(codex_rollout_budget_units), 0) AS codex_rollout_budget_units
           FROM usage_hourly
          WHERE hour_start >= ${from}
            AND hour_start < ${to}
@@ -256,7 +271,9 @@ export class UsageReporter {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(codex_rollout_budget_units), 0) AS codex_rollout_budget_units
           FROM usage_hourly
          WHERE hour_start >= ${from}
            AND hour_start < ${to}
@@ -270,7 +287,9 @@ export class UsageReporter {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(codex_rollout_budget_units), 0) AS codex_rollout_budget_units
           FROM usage_hourly
          WHERE hour_start >= ${from}
            AND hour_start < ${to}
@@ -284,7 +303,9 @@ export class UsageReporter {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens,
                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens
+               COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+               COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+               COALESCE(SUM(codex_rollout_budget_units), 0) AS codex_rollout_budget_units
           FROM usage_hourly
          WHERE hour_start >= ${from}
            AND hour_start < ${to}
@@ -326,7 +347,7 @@ export class UsageReporter {
       SELECT id, created_at, completed_at, duration_ms, endpoint, model, stream,
              credential_id, client_hash, client_request_id, upstream_response_id,
              status_code, error_code, input_tokens, output_tokens, total_tokens,
-             cached_tokens, reasoning_tokens
+             cached_tokens, reasoning_tokens, cache_write_tokens, codex_rollout_budget_units
         FROM usage_events
        WHERE created_at >= ${query.from}
          AND created_at < ${query.to}
@@ -393,6 +414,8 @@ async function createSchema(sql: Sql): Promise<void> {
       output_tokens BIGINT NOT NULL DEFAULT 0,
       total_tokens BIGINT NOT NULL DEFAULT 0,
       cached_tokens BIGINT NOT NULL DEFAULT 0,
+      cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+      codex_rollout_budget_units NUMERIC NOT NULL DEFAULT 0,
       reasoning_tokens BIGINT NOT NULL DEFAULT 0
     )
   `;
@@ -420,10 +443,19 @@ async function createSchema(sql: Sql): Promise<void> {
       output_tokens BIGINT NOT NULL DEFAULT 0,
       total_tokens BIGINT NOT NULL DEFAULT 0,
       cached_tokens BIGINT NOT NULL DEFAULT 0,
+      cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+      codex_rollout_budget_units NUMERIC NOT NULL DEFAULT 0,
       reasoning_tokens BIGINT NOT NULL DEFAULT 0,
       PRIMARY KEY (hour_start, endpoint, model, credential_id, client_hash)
     )
   `;
+  for (const table of ["usage_events", "usage_hourly"]) {
+    await sql`
+      ALTER TABLE ${sql(table)}
+        ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS codex_rollout_budget_units NUMERIC NOT NULL DEFAULT 0
+    `;
+  }
   await sql`
     CREATE INDEX IF NOT EXISTS idx_usage_hourly_hour_start
       ON usage_hourly(hour_start DESC)
@@ -442,6 +474,8 @@ function aggregateFromRow(row: UsageAggregateDbRow | undefined): Omit<TokenUsage
     inputTokens: row === undefined ? 0 : optionalDbNumber(row.input_tokens, "input_tokens") ?? 0,
     outputTokens: row === undefined ? 0 : optionalDbNumber(row.output_tokens, "output_tokens") ?? 0,
     totalTokens: row === undefined ? 0 : optionalDbNumber(row.total_tokens, "total_tokens") ?? 0,
+    cacheWriteTokens: optionalDbNumber(row?.cache_write_tokens, "cache_write_tokens") ?? 0,
+    codexRolloutBudgetUnits: optionalDbNumber(row?.codex_rollout_budget_units, "codex_rollout_budget_units") ?? 0,
     cachedTokens: row === undefined ? 0 : optionalDbNumber(row.cached_tokens, "cached_tokens") ?? 0,
     reasoningTokens: row === undefined ? 0 : optionalDbNumber(row.reasoning_tokens, "reasoning_tokens") ?? 0,
   };

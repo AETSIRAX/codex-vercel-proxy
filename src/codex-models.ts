@@ -10,12 +10,13 @@ export interface CodexModelInfo {
   multiAgentReasoningEffort?: string;
   serviceTiers: readonly string[];
   hidden?: boolean;
+  defaultVerbosity?: "low" | "high";
   // Tier Codex requests when the user has not chosen one
   // (codex-rs: ModelPreset.default_service_tier).
   defaultServiceTier?: string;
 }
 
-// Snapshot of codex-rs/models-manager/models.json (openai/codex rust-v0.170.0).
+// Snapshot of codex-rs/models-manager/models.json (openai/codex rust-v0.177.3).
 // Only the fields the proxy needs for request shaping are kept here; the order
 // follows the catalog priority so the first entry is Codex's default model.
 const EFFORTS_UP_TO_ULTRA = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
@@ -23,6 +24,14 @@ const EFFORTS_UP_TO_MAX = ["low", "medium", "high", "xhigh", "max"] as const;
 const EFFORTS_UP_TO_XHIGH = ["low", "medium", "high", "xhigh"] as const;
 
 export const CODEX_MODEL_CATALOG: readonly CodexModelInfo[] = [
+  {
+    slug: "gpt-6.3-astra",
+    useResponsesLite: true,
+    supportedReasoningEfforts: [...EFFORTS_UP_TO_ULTRA, "persistent"],
+    defaultReasoningEffort: "low",
+    multiAgentReasoningEffort: "xhigh",
+    serviceTiers: ["priority"],
+  },
   {
     slug: "gpt-6.2-sol",
     useResponsesLite: true,
@@ -111,6 +120,7 @@ export const CODEX_MODEL_CATALOG: readonly CodexModelInfo[] = [
   },
   {
     slug: "gpt-daybreak-red-latest",
+    defaultVerbosity: "high",
     hidden: true,
     useResponsesLite: true,
     supportedReasoningEfforts: EFFORTS_UP_TO_ULTRA,

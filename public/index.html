@@ -2539,7 +2539,7 @@
                   <div class="setting">
                     <div>
                       <h3>Fast mode</h3>
-                      <p>客户端未传 <span class="mono">service_tier</span> 时的兜底：开启后写入 <span class="mono">priority</span>，关闭后按模型默认（<span class="mono">gpt-6-sol</span>、<span class="mono">gpt-6-luna</span> 默认仍为 Fast）。客户端显式传入的值始终优先，模型不支持的 tier 会被丢弃。</p>
+                      <p>普通客户端省略 <span class="mono">service_tier</span> 时，开启后写入 <span class="mono">priority</span>，关闭后按模型默认（<span class="mono">gpt-6-sol</span>、<span class="mono">gpt-6-luna</span> 默认仍为 Fast）。原生 Codex 请求沿用客户端设置。</p>
                     </div>
                     <div class="setting-control">
                       <span class="badge ok" id="fast-mode-status">已开启</span>
@@ -3515,10 +3515,10 @@
         nodes.statRequests.textContent = formatNumber(requestCount);
         nodes.statLatency.textContent = `平均 ${formatDuration(eventStats.avgDuration)}`;
         nodes.statTokens.textContent = formatCompact(total.totalTokens || 0);
-        nodes.statTokens.title = `${formatNumber(total.totalTokens || 0)} tokens`;
+        nodes.statTokens.title = `${formatNumber(total.totalTokens || 0)} tokens · Codex 预算单位 ${total.codexRolloutBudgetUnits || 0}`;
         nodes.statTokenSplit.textContent = `输入 ${formatCompact(total.inputTokens || 0)} · 输出 ${formatCompact(total.outputTokens || 0)}`;
         nodes.statCacheRate.textContent = String(cacheRate);
-        nodes.statCached.textContent = `缓存 ${formatCompact(total.cachedTokens || 0)}`;
+        nodes.statCached.textContent = `读取 ${formatCompact(total.cachedTokens || 0)} · 写入 ${formatCompact(total.cacheWriteTokens || 0)}`;
         nodes.statReasoning.textContent = `思考 ${formatCompact(total.reasoningTokens || 0)}（输出的 ${rate(total.reasoningTokens, total.outputTokens)}%）`;
         nodes.statErrorRate.textContent = String(eventStats.errorRate);
         nodes.statErrorDetail.textContent = state.usageEvents.length === 0
@@ -3940,7 +3940,7 @@
           if (duration >= SLOW_EVENT_MS) durationNode.style.color = "var(--bad)";
           else if (duration >= 2000) durationNode.style.color = "var(--warn)";
           const tokens = node("span", "num muted", `${formatCompact(event.inputTokens || 0)} / ${formatCompact(event.outputTokens || 0)}`);
-          tokens.title = `输入 ${formatNumber(event.inputTokens || 0)} · 输出 ${formatNumber(event.outputTokens || 0)} · 总 ${formatNumber(event.totalTokens || 0)}`;
+          tokens.title = `输入 ${formatNumber(event.inputTokens || 0)} · 输出 ${formatNumber(event.outputTokens || 0)} · 总 ${formatNumber(event.totalTokens || 0)} · 缓存写入 ${formatNumber(event.cacheWriteTokens || 0)} · Codex 预算单位 ${event.codexRolloutBudgetUnits || 0}`;
           const tr = document.createElement("tr");
           tr.append(
             td(formatDate(event.createdAt), "mono num muted", "时间"),

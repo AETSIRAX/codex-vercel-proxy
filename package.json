@@ -8,7 +8,7 @@
     "local": "npx vercel dev --local --listen 127.0.0.1:3000",
     "deploy": "npx vercel deploy --prod",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && tsc --outDir /private/tmp/codex-vercel-proxy-test-build --noEmit false && node --test /private/tmp/codex-vercel-proxy-test-build/tests/*.test.js",
+    "test": "node tests/run.mjs",
     "check": "npm run test"
   },
   "engines": {

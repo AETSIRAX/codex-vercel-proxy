@@ -1,4 +1,4 @@
-import { parseJwtIdentity } from "./jwt.js";
+import { tokenIdentity } from "./jwt.js";
 import { base64UrlEncode, isRecord, numberValue, stringValue, textToBytes } from "./utils.js";
 
 // Codex CLI OAuth client. The same public client id is used for token refresh in
@@ -119,6 +119,9 @@ export function parseCallbackInput(raw: string): CallbackParams {
       const description = stringValue(params.get("error_description"));
       throw new Error(description ? `${error}: ${description}` : `authorization failed: ${error}`);
     }
+    if (params.getAll("code").length > 1 || params.getAll("state").length > 1) {
+      throw new Error("ambiguous OAuth callback parameters");
+    }
     const code = stringValue(params.get("code"));
     if (code) {
       return { code, state: stringValue(params.get("state")) };
@@ -150,7 +153,7 @@ export async function completeCodexOAuth(input: CodexOAuthCompleteInput): Promis
   }
   const callback = parseCallbackInput(callbackSource);
   const expectedState = stringValue(input.expectedState);
-  if (expectedState && callback.state && callback.state !== expectedState) {
+  if (callbackSource.includes("?") && (!expectedState || callback.state !== expectedState)) {
     throw new Error("OAuth state mismatch; restart the OAuth login");
   }
   const token = await exchangeCode(callback.code, verifier);
@@ -160,6 +163,7 @@ export async function completeCodexOAuth(input: CodexOAuthCompleteInput): Promis
 async function exchangeCode(code: string, codeVerifier: string): Promise<TokenResponse> {
   const response = await fetch(OPENAI_TOKEN_URL, {
     method: "POST",
+    signal: AbortSignal.timeout(45_000),
     headers: {
       Accept: "application/json",
       "Content-Type": "application/x-www-form-urlencoded",
@@ -174,7 +178,7 @@ async function exchangeCode(code: string, codeVerifier: string): Promise<TokenRe
   });
   const body = await response.text();
   if (!response.ok) {
-    throw new Error(`token exchange failed with HTTP ${response.status}: ${truncate(body)}`);
+    throw new Error(`token exchange failed with HTTP ${response.status}`);
   }
   let value: unknown;
   try {
@@ -182,7 +186,7 @@ async function exchangeCode(code: string, codeVerifier: string): Promise<TokenRe
   } catch {
     throw new Error("token exchange response was not valid JSON");
   }
-  if (!isRecord(value) || typeof value.access_token !== "string") {
+  if (!isRecord(value) || typeof value.access_token !== "string" || !value.access_token.trim()) {
     throw new Error("token exchange response did not include access_token");
   }
   const refreshToken = stringValue(value.refresh_token);
@@ -199,7 +203,7 @@ async function exchangeCode(code: string, codeVerifier: string): Promise<TokenRe
 }
 
 function toResult(token: TokenResponse): CodexOAuthResult {
-  const identity = parseJwtIdentity(token.id_token);
+  const identity = tokenIdentity(token.access_token, token.id_token);
   const now = Date.now();
   const expiresAt =
     token.expires_in !== undefined
@@ -220,9 +224,4 @@ function toResult(token: TokenResponse): CodexOAuthResult {
     email: identity.email,
     expiresAt,
   };
-}
-
-function truncate(body: string): string {
-  const compact = body.replace(/\s+/g, " ").trim();
-  return compact.length > 300 ? `${compact.slice(0, 300)}…` : compact;
 }

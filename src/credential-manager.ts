@@ -3,7 +3,7 @@ import { rankCredentialIdsByAffinity } from "./codex-affinity.js";
 import { decryptJson, encryptJson } from "./crypto.js";
 import { database, type Sql } from "./db.js";
 import { envString, type AppEnv } from "./env.js";
-import { parseJwtIdentity } from "./jwt.js";
+import { tokenIdentity } from "./jwt.js";
 import {
   fetchCredentialRateLimits,
   isUsageLimitErrorType,
@@ -112,13 +112,17 @@ export interface CredentialSelectionOptions {
 
 type SqlJsonValue = Parameters<Sql["json"]>[0];
 
+type RefreshReason = "proactive_expiry" | "scheduled" | "unauthorized_recovery" | "forced";
+
+// The lock owner already recorded this failure (or lost the lease).
+class RefreshAttemptError extends Error {}
+
 class TokenRefreshError extends Error {
   constructor(
     readonly status: number,
-    readonly body: string,
     readonly code?: string,
   ) {
-    super(`token refresh failed with HTTP ${status}: ${body}`);
+    super(`token refresh failed with HTTP ${status}${code && /^[a-z_]{1,64}$/.test(code) ? ` (${code})` : ""}`);
   }
 
   // Mirrors codex-rs classify_refresh_token_failure: an explicit refresh_token_*
@@ -187,12 +191,14 @@ async function createSchema(sql: Sql): Promise<void> {
       last_used_at BIGINT,
       next_retry_at BIGINT,
       refresh_lock_until BIGINT,
+      refresh_lock_owner TEXT,
       rate_limits_json JSONB,
       rate_limits_updated_at BIGINT,
       success_count BIGINT NOT NULL DEFAULT 0,
       failure_count BIGINT NOT NULL DEFAULT 0
     )
   `;
+  await sql`ALTER TABLE credentials ADD COLUMN IF NOT EXISTS refresh_lock_owner TEXT`;
   await sql`ALTER TABLE credentials ADD COLUMN IF NOT EXISTS rate_limits_json JSONB`;
   await sql`ALTER TABLE credentials ADD COLUMN IF NOT EXISTS rate_limits_updated_at BIGINT`;
   await sql`
@@ -227,6 +233,7 @@ export class CredentialManager {
         last_error = NULL,
         next_retry_at = NULL,
         refresh_lock_until = NULL,
+        refresh_lock_owner = NULL,
         rate_limits_json = NULL,
         rate_limits_updated_at = NULL
     `;
@@ -265,7 +272,7 @@ export class CredentialManager {
       try {
         let credential = await this.decryptCredential(row.encryptedJson);
         if (this.shouldRefresh(credential, true)) {
-          const result = await this.refreshAndStore(row, credential, { force: false, enforceMinInterval: true });
+          const result = await this.refreshAndStore(row, credential, "proactive_expiry");
           if (!result.credential) {
             exclude.push(row.id);
             continue;
@@ -285,7 +292,7 @@ export class CredentialManager {
         };
       } catch (error) {
         exclude.push(row.id);
-        if (!isPermanentRefreshFailure(error)) {
+        if (!(error instanceof RefreshAttemptError)) {
           await this.markFailure(row.id, 0, normalizeErrorMessage(error), {
             retryAfterSeconds: this.failureCooldownSeconds(),
           });
@@ -336,24 +343,25 @@ export class CredentialManager {
       const current = await this.decryptCredential(row.encryptedJson);
       // Another instance may already have rotated the token; reuse it instead
       // of spending a refresh (refresh tokens are single-use).
+      if (current.accountId !== credential.accountId) return undefined;
       if (hasNewerToken(current, credential.token)) {
         return selectedCredentialFrom(row, current);
       }
       if (!current.refreshToken) {
         return undefined;
       }
-      const result = await this.refreshAndStore(row, current, { force: true, enforceMinInterval: false });
+      const result = await this.refreshAndStore(row, current, "unauthorized_recovery");
       if (result.refreshed && result.credential !== undefined && hasNewerToken(result.credential, credential.token)) {
         return selectedCredentialFrom(row, result.credential);
       }
       if (result.lockHeld) {
         // Lock contention is not a refresh failure: wait for the other
         // instance's token to land and replay with it.
-        return this.awaitConcurrentRefresh(row.id, credential.token);
+        return this.awaitConcurrentRefresh(credential);
       }
       return undefined;
     } catch (error) {
-      if (!isPermanentRefreshFailure(error)) {
+      if (!(error instanceof RefreshAttemptError)) {
         await this.markFailure(row.id, 0, normalizeErrorMessage(error), {
           retryAfterSeconds: this.failureCooldownSeconds(),
         });
@@ -362,15 +370,16 @@ export class CredentialManager {
     }
   }
 
-  private async awaitConcurrentRefresh(id: string, staleToken: string): Promise<SelectedCredential | undefined> {
+  private async awaitConcurrentRefresh(stale: SelectedCredential): Promise<SelectedCredential | undefined> {
     for (let attempt = 0; attempt < CONCURRENT_REFRESH_WAIT_ATTEMPTS; attempt += 1) {
       await sleep(CONCURRENT_REFRESH_WAIT_INTERVAL_MS);
-      const row = await this.rowById(id);
+      const row = await this.rowById(stale.id);
       if (!row || row.disabled) {
         return undefined;
       }
       const current = await this.decryptCredential(row.encryptedJson);
-      if (hasNewerToken(current, staleToken)) {
+      if (current.accountId !== stale.accountId) return undefined;
+      if (hasNewerToken(current, stale.token)) {
         return selectedCredentialFrom(row, current);
       }
     }
@@ -413,7 +422,8 @@ export class CredentialManager {
          SET disabled = ${!enabled},
              updated_at = ${now},
              next_retry_at = NULL,
-             refresh_lock_until = NULL
+             refresh_lock_until = NULL,
+             refresh_lock_owner = NULL
        WHERE id = ${id}
     `;
     const row = await this.rowById(id);
@@ -436,9 +446,9 @@ export class CredentialManager {
       throw new Error("credential not found");
     }
     const credential = await this.decryptCredential(row.encryptedJson);
-    const result = await this.refreshAndStore(row, credential, { force: true, enforceMinInterval: false });
+    const result = await this.refreshAndStore(row, credential, "forced");
     if (!result.credential) {
-      throw new Error("credential refresh is already in progress");
+      throw new Error("credential changed or refresh is already in progress");
     }
     if (!result.credential.accessToken) {
       throw new Error("credential has no usable token");
@@ -477,10 +487,10 @@ export class CredentialManager {
         if (!this.shouldRefresh(credential, false)) {
           return { refreshed: 0, failed: 0 };
         }
-        const result = await this.refreshAndStore(row, credential, { force: false, enforceMinInterval: false });
+        const result = await this.refreshAndStore(row, credential, "scheduled");
         return { refreshed: result.refreshed ? 1 : 0, failed: 0 };
       } catch (error) {
-        if (!isPermanentRefreshFailure(error)) {
+        if (!(error instanceof RefreshAttemptError)) {
           await this.markFailure(row.id, 0, normalizeErrorMessage(error), {
             retryAfterSeconds: this.failureCooldownSeconds(),
           });
@@ -512,10 +522,10 @@ export class CredentialManager {
     const results = await mapWithConcurrency(rows, REFRESH_DUE_CONCURRENCY, async (row) => {
       try {
         const credential = await this.decryptCredential(row.encryptedJson);
-        const result = await this.refreshAndStore(row, credential, { force: true, enforceMinInterval: false });
+        const result = await this.refreshAndStore(row, credential, "forced");
         return { refreshed: result.refreshed ? 1 : 0, failed: 0 };
       } catch (error) {
-        if (!isPermanentRefreshFailure(error)) {
+        if (!(error instanceof RefreshAttemptError)) {
           await this.markFailure(row.id, 0, normalizeErrorMessage(error), {
             retryAfterSeconds: this.failureCooldownSeconds(),
           });
@@ -724,7 +734,7 @@ export class CredentialManager {
     const tokenType = optionalImportString(input, "type");
     // Fill identity fields from the id_token the way Codex does on login, so an
     // import that only carries raw tokens still gets account id, email and plan.
-    const identity = parseJwtIdentity(idToken);
+    const identity = tokenIdentity(accessToken, idToken);
     const resolvedAccountId = accountId ?? identity.accountId;
     const resolvedEmail = email ?? identity.email;
     const label = resolvedEmail || resolvedAccountId || "codex";
@@ -750,10 +760,22 @@ export class CredentialManager {
   }
 
   private async defaultCredentialId(credential: PrivateCredential): Promise<string> {
-    const seed = credential.email ?? credential.accountId ?? credential.refreshToken;
-    if (!seed) {
-      throw new Error("credential must include email, account_id, or refresh_token");
+    const { email, accountId, userId, refreshToken } = credential;
+    const legacySeed = email ?? accountId ?? refreshToken;
+    if (!legacySeed) throw new Error("credential identity is required");
+    const legacyId = `codex-${(await sha256Hex(legacySeed)).slice(0, 20)}`;
+    // Keep the historical id (including usage and success counts) only for
+    // the same workspace. A matching email alone is not sufficient.
+    const legacy = await this.rowById(legacyId);
+    if (legacy) {
+      const previous = await this.decryptCredential(legacy.encryptedJson);
+      if (previous.accountId === accountId && (!previous.userId || !userId || previous.userId === userId)) {
+        return legacyId;
+      }
+    } else if (!accountId) {
+      return legacyId;
     }
+    const seed = JSON.stringify([accountId, email?.toLowerCase() ?? userId]);
     return `codex-${(await sha256Hex(seed)).slice(0, 20)}`;
   }
 
@@ -799,7 +821,8 @@ export class CredentialManager {
     }
     const expiresAt = parseTime(credential.expiresAt);
     if (expiresAt === undefined) {
-      return false;
+      const last = parseTime(credential.lastRefresh);
+      return !!credential.refreshToken && last !== undefined && Date.now() - last >= 8 * 24 * 3600_000;
     }
     const now = Date.now();
     if (expiresAt <= now) {
@@ -811,70 +834,51 @@ export class CredentialManager {
         return false;
       }
     }
-    return expiresAt - now <= this.refreshLeadSeconds() * 1000 && credential.refreshToken !== undefined;
+    const lead = enforceExpired ? Math.min(300, this.refreshLeadSeconds()) : this.refreshLeadSeconds();
+    return expiresAt - now <= lead * 1000 && credential.refreshToken !== undefined;
   }
 
   private async refreshAndStore(
-    row: CredentialRow,
-    credential: PrivateCredential,
-    options: { force: boolean; enforceMinInterval: boolean },
+    row: CredentialRow, credential: PrivateCredential, reason: RefreshReason,
   ): Promise<RefreshStoreResult> {
-    const existing = refreshInflight.get(row.id);
-    if (existing) {
-      return existing;
-    }
-    const refresh = this.refreshAndStoreInner(row, credential, options).finally(() => {
-      refreshInflight.delete(row.id);
-    });
-    refreshInflight.set(row.id, refresh);
+    // A re-import uses a fresh AES-GCM IV, even for identical contents.
+    const key = row.id + ":" + await sha256Hex(row.encryptedJson);
+    const existing = refreshInflight.get(key);
+    if (existing) return existing;
+    const refresh = this.refreshAndStoreInner(row, credential, reason).finally(() => refreshInflight.delete(key));
+    refreshInflight.set(key, refresh);
     return refresh;
   }
 
   private async refreshAndStoreInner(
-    row: CredentialRow,
-    credential: PrivateCredential,
-    options: { force: boolean; enforceMinInterval: boolean },
+    row: CredentialRow, current: PrivateCredential, reason: RefreshReason,
   ): Promise<RefreshStoreResult> {
-    if (!credential.refreshToken) {
-      throw new Error("credential has no refresh token");
-    }
+    if (!current.refreshToken) throw new Error("credential has no refresh token");
     const now = Date.now();
+    const owner = crypto.randomUUID();
     const lockUntil = now + this.refreshLockSeconds() * 1000;
-    const locked = await this.sql<CredentialDbRow[]>`
+    const locked = await this.sql`
       UPDATE credentials
-         SET refresh_lock_until = ${lockUntil},
-             updated_at = ${now}
-       WHERE id = ${row.id}
+         SET refresh_lock_until = ${lockUntil}, refresh_lock_owner = ${owner}, updated_at = ${now}
+       WHERE id = ${row.id} AND encrypted_json = ${row.encryptedJson} AND disabled = ${row.disabled}
          AND (refresh_lock_until IS NULL OR refresh_lock_until <= ${now})
-       RETURNING id, label, encrypted_json, disabled, last_error, created_at, updated_at,
-                 last_used_at, next_retry_at, refresh_lock_until, rate_limits_json, rate_limits_updated_at,
-                 success_count, failure_count
+       RETURNING id
     `;
-    if (locked.length === 0) {
-      return { refreshed: false, lockHeld: true };
-    }
+    if (!locked.length) return { refreshed: false, lockHeld: true };
+
+    // Compare both the lease and credential version on every write, including
+    // failures. A late refresh must not overwrite a new login or clear its lock.
     try {
-      const lockedRow = normalizeRow(locked[0]);
-      const current = await this.decryptCredential(lockedRow.encryptedJson);
-      if (!current.refreshToken) {
-        throw new Error("credential has no refresh token");
+      const refreshed = await this.refreshWithOpenAI(current.refreshToken, reason);
+      const identity = tokenIdentity(refreshed.access_token, refreshed.id_token);
+      if (current.accountId && identity.accountId && current.accountId !== identity.accountId) {
+        throw new Error("token refresh returned a different workspace");
       }
-      if (!options.force && !this.shouldRefresh(current, options.enforceMinInterval)) {
-        await this.sql`
-          UPDATE credentials
-             SET refresh_lock_until = NULL,
-                 updated_at = ${Date.now()}
-           WHERE id = ${row.id}
-        `;
-        return { credential: current, refreshed: false };
-      }
-      const refreshed = await this.refreshWithOpenAI(current.refreshToken);
-      const identity = parseJwtIdentity(refreshed.id_token);
       const refreshedAt = Date.now();
       const next: PrivateCredential = {
         ...current,
         accessToken: refreshed.access_token,
-        refreshToken: refreshed.refresh_token,
+        refreshToken: refreshed.refresh_token ?? current.refreshToken,
         idToken: refreshed.id_token ?? current.idToken,
         tokenType: refreshed.token_type ?? current.tokenType,
         accountId: identity.accountId ?? current.accountId,
@@ -882,78 +886,63 @@ export class CredentialManager {
         planType: identity.planType ?? current.planType,
         userId: identity.userId ?? current.userId,
         fedramp: identity.fedramp ?? current.fedramp,
-        expiresAt:
-          refreshed.expires_in !== undefined
-            ? new Date(refreshedAt + refreshed.expires_in * 1000).toISOString()
-            : identity.expiresAt ?? current.expiresAt,
+        expiresAt: refreshed.expires_in !== undefined
+          ? new Date(refreshedAt + refreshed.expires_in * 1000).toISOString()
+          : identity.expiresAt,
         lastRefresh: new Date(refreshedAt).toISOString(),
       };
-      await this.sql`
+      const saved = await this.sql`
         UPDATE credentials
            SET encrypted_json = ${await this.encryptCredential(next)},
-               last_error = NULL,
-               next_retry_at = NULL,
-               refresh_lock_until = NULL,
-               updated_at = ${refreshedAt}
-         WHERE id = ${row.id}
+               last_error = NULL, next_retry_at = NULL,
+               refresh_lock_until = NULL, refresh_lock_owner = NULL, updated_at = ${refreshedAt}
+         WHERE id = ${row.id} AND refresh_lock_owner = ${owner} AND encrypted_json = ${row.encryptedJson}
+         RETURNING id
       `;
+      if (!saved.length) return { refreshed: false, lockHeld: true };
       return { credential: next, refreshed: true };
     } catch (error) {
-      if (isPermanentRefreshFailure(error)) {
-        await this.markPermanentRefreshFailure(row.id, normalizeErrorMessage(error));
-      } else {
-        await this.sql`UPDATE credentials SET refresh_lock_until = NULL, updated_at = ${Date.now()} WHERE id = ${row.id}`;
-      }
-      throw error;
+      const permanent = isPermanentRefreshFailure(error);
+      const message = error instanceof TokenRefreshError ? error.message : "could not refresh credential";
+      const failedAt = Date.now();
+      await this.sql`
+        UPDATE credentials
+           SET disabled = disabled OR ${permanent},
+               failure_count = failure_count + 1, last_error = ${message},
+               next_retry_at = ${permanent ? null : failedAt + this.failureCooldownSeconds() * 1000},
+               refresh_lock_until = NULL, refresh_lock_owner = NULL, updated_at = ${failedAt}
+         WHERE id = ${row.id} AND refresh_lock_owner = ${owner} AND encrypted_json = ${row.encryptedJson}
+      `;
+      throw new RefreshAttemptError(message);
     }
   }
 
-  private async refreshWithOpenAI(refreshToken: string): Promise<TokenRefreshResponse> {
+  private async refreshWithOpenAI(refreshToken: string, reason: RefreshReason): Promise<TokenRefreshResponse> {
     const response = await fetch(OPENAI_TOKEN_URL, {
       method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
+      signal: AbortSignal.timeout(45_000),
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
       body: JSON.stringify({
         client_id: CODEX_CLIENT_ID,
         grant_type: "refresh_token",
         refresh_token: refreshToken,
+        refresh_reason: reason,
       }),
     });
     const body = await response.text();
-    if (!response.ok) {
-      throw new TokenRefreshError(response.status, body, parseRefreshErrorCode(body));
-    }
+    if (!response.ok) throw new TokenRefreshError(response.status, parseRefreshErrorCode(body));
     const value: unknown = JSON.parse(body);
-    if (!isRecord(value) || typeof value.access_token !== "string") {
+    const accessToken = isRecord(value) ? stringValue(value.access_token) : undefined;
+    if (!isRecord(value) || !accessToken) {
       throw new Error("token refresh response did not include access_token");
     }
-    const newRefreshToken = stringValue(value.refresh_token);
-    if (!newRefreshToken) {
-      throw new Error("token refresh response did not include refresh_token");
-    }
     return {
-      access_token: value.access_token,
-      refresh_token: newRefreshToken,
+      access_token: accessToken,
+      refresh_token: stringValue(value.refresh_token),
       id_token: stringValue(value.id_token),
       token_type: stringValue(value.token_type),
       expires_in: numberValue(value.expires_in),
     };
-  }
-
-  private async markPermanentRefreshFailure(id: string, message: string): Promise<void> {
-    const now = Date.now();
-    await this.sql`
-      UPDATE credentials
-         SET disabled = TRUE,
-             failure_count = failure_count + 1,
-             last_error = ${message},
-             next_retry_at = NULL,
-             refresh_lock_until = NULL,
-             updated_at = ${now}
-       WHERE id = ${id}
-    `;
   }
 
   private async markFailure(id: string, status: number, message: string, retry: RetryDecision): Promise<void> {

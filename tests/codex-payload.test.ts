@@ -157,7 +157,7 @@ test("responses lite payload keeps lite-aware client input untouched", async () 
   assert.equal(payload.parallel_tool_calls, false);
   assert.equal("instructions" in payload, false);
   assert.deepEqual(payload.input, clientInput);
-  assert.deepEqual(payload.reasoning, { effort: "max", context: "current_turn" });
+  assert.deepEqual(payload.reasoning, { effort: "max", context: "all_turns" });
 });
 
 test("responses lite payload groups all tools inside additional_tools like codex", async () => {
@@ -201,7 +201,7 @@ test("responses lite payload groups all tools inside additional_tools like codex
 test("responses lite payload always carries reasoning.context and encrypted content include", async () => {
   const payload = await prepareCodexPayload({ model: "gpt-5.6-sol", input: "hi" }, true, settings);
 
-  assert.deepEqual(payload.reasoning, { context: "all_turns" });
+  assert.deepEqual(payload.reasoning, { effort: "low", context: "all_turns" });
   assert.deepEqual(payload.include, ["reasoning.encrypted_content"]);
 });
 
@@ -244,7 +244,7 @@ test("encrypted reasoning content is always requested", async () => {
   );
 
   assert.deepEqual(withoutReasoning.include, ["reasoning.encrypted_content"]);
-  assert.deepEqual(withInclude.include, ["web_search_call.action.sources", "reasoning.encrypted_content"]);
+  assert.deepEqual(withInclude.include, ["reasoning.encrypted_content", "web_search_call.action.sources"]);
 });
 
 test("service tier prefers the client value and falls back to fast mode", async () => {
@@ -381,7 +381,7 @@ test("prompt cache key from the request identity is applied", async () => {
   assert.equal(payload.prompt_cache_key, "resolved-key");
 });
 
-test("non-lite models keep the existing payload shape", async () => {
+test("non-lite models retain tools and move instructions to a developer message", async () => {
   const payload = await prepareCodexPayload(
     {
       model: "gpt-5.5",
@@ -395,10 +395,13 @@ test("non-lite models keep the existing payload shape", async () => {
   );
 
   assert.equal(payload.parallel_tool_calls, true);
-  assert.equal(payload.instructions, "be brief");
+  assert.equal("instructions" in payload, false);
+  assert.deepEqual((payload.input as JsonObject[])[0], {
+    type: "message", role: "developer", content: [{ type: "input_text", text: "be brief" }],
+  });
   assert.deepEqual(payload.tools, [{ type: "function", name: "get_weather" }]);
   assert.deepEqual(payload.reasoning, { effort: "xhigh" });
-  assert.equal((payload.input as JsonObject[]).length, 1);
+  assert.equal((payload.input as JsonObject[]).length, 2);
 });
 
 test("responses preserves an explicit choice to disable parallel tool calls", async () => {

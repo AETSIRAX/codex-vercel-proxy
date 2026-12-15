@@ -80,9 +80,11 @@ curl -i "https://<vercel-domain>/healthz"
 
 ## GET /v1/models
 
-普通请求返回 `MODELS` 环境变量配置的 OpenAI 格式模型列表。未配置时默认返回 `gpt-6.2-sol,gpt-6.2-astra,gpt-6.1-terra,gpt-6.1-sol,gpt-6-astra,gpt-6-sol,gpt-6-luna,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5`。
+普通请求返回 `MODELS` 环境变量配置的 OpenAI 格式模型列表。未配置时默认返回 `gpt-6.3-astra,gpt-6.2-sol,gpt-6.2-astra,gpt-6.1-terra,gpt-6.1-sol,gpt-6-astra,gpt-6-sol,gpt-6-luna,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.5`。
 
 Codex CLI 携带 `client_version` 查询参数时，请求会转发到 Codex 原生 `/models` 端点，响应保持 `{"models":[...]}` 格式，并透传 `If-None-Match`/`ETag` 缓存语义。
+
+配置 `model_catalog_url` 后，Codex 会请求 `GET /v1/models?client_version=...`，使用上游账号返回的能力与默认值。代理转发 `ETag` 和 `304`，不在不同账号之间共享目录。普通 `GET /v1/models` 使用内置快照或 `MODELS`。已有部署若设置过 `MODELS`，需要同步更新或移除该覆盖才能看到新的默认列表。
 
 请求：
 
@@ -133,7 +135,9 @@ curl "https://<vercel-domain>/v1/models" \
 
 ## Codex 后端扩展接口
 
-以下接口选择 Codex 凭证、附加 ChatGPT 账号头，并沿用 `401`（先刷新 token 原凭证重试）、`403`、`429`、`5xx` 凭证轮换规则：
+仅凭据认证失败和明确的账号用量限制（`429` 且错误码或类型为 `usage_limit_reached`、`usage_not_included`）可触发轮换。认证失败先在同一账号恢复一次。请求参数错误、权限拒绝、预算限制、路由限速及上游过载直接返回，不计入凭据失败。携带 `x-codex-turn-state` 的请求不会在本次请求内换账号重放。
+
+以下扩展接口共用该策略。
 
 | 代理路径 | 上游路径 | 用途 |
 | --- | --- | --- |
@@ -213,11 +217,15 @@ data: {"type":"response.output_text.delta","delta":"Hello",...}
 data: {"type":"response.completed","response":{...}}
 ```
 
-`incomplete_details.reason` 为 `interrupted` 的 `response.incomplete` 与 Codex 一样按正常结束处理。已识别的请求拒绝、模型错误和容量错误直接返回，凭证可继续使用。聚合响应保留错误码，并通过 `Retry-After` 返回上游给出的重试时间。上游在 `response.completed` 或 `response.failed` 之前断开时，代理会补发一个 `data: {"type":"error","code":"bad_upstream_response","message":"..."}` 事件再结束流，而不是让流看起来正常完成；Chat Completions 对应输出一个 `error` chunk 后跟 `[DONE]`。客户端主动断开连接时，代理会立即取消上游请求，不计入凭证失败。
+终止事件需要有效的 `response.id`。`usage` 存在时校验 token 计数，结构不合法或提前断流记为 `502 bad_upstream_response`。`response.incomplete` 的 `interrupted` 按正常结束处理并设 `end_turn=false`。`content_filter` 在聚合模式返回 `400`，其他未完成原因返回 `502 response_incomplete`。聚合错误和 Chat 错误块在 `response` 中保留可用的部分输出、原因、ID 和用量。网络超时记为 `504`，客户端中断记为 `499`。
+
+已识别的请求拒绝、模型错误和容量错误直接返回，凭证可继续使用。聚合响应保留错误码，并通过 `Retry-After` 返回上游给出的重试时间。上游在 `response.completed` 或 `response.failed` 之前断开时，代理会补发一个 `data: {"type":"error","code":"bad_upstream_response","message":"..."}` 事件再结束流，而不是让流看起来正常完成；Chat Completions 对应输出一个 `error` chunk 后跟 `[DONE]`。客户端主动断开连接时，代理会立即取消上游请求，不计入凭证失败。
 
 ### Responses 请求处理规则
 
-转发前会执行以下处理：
+满足以下任一条件的 Responses 请求按原生 Codex 处理。请求头 `x-openai-internal-codex-responses-lite` 为 `true`，输入含 `additional_tools`，或请求同时带 `client_metadata` 和 `session-id` / `thread-id`。代理保留客户端选择的服务层级、缓存键的缺省状态、增量工具历史、延迟工具、加密内容和扩展字段。Fast mode 只为普通客户端兜底。原生请求仍使用上游要求的 `stream=true` 和 `store=false`，Lite 固定 `reasoning.context="all_turns"` 和 `parallel_tool_calls=false`。
+
+普通客户端的转换规则如下。
 
 | 字段 | 行为 |
 | --- | --- |
@@ -227,9 +235,11 @@ data: {"type":"response.completed","response":{...}}
 | `parallel_tool_calls` | 普通模型缺省为 `true`，保留显式 `false`。Responses Lite 固定为 `false` |
 | `include` | 总是追加 `"reasoning.encrypted_content"`（与 Codex CLI 一致），其他 include 值保留 |
 | `reasoning.effort` | `ultra` 按模型目录映射为该模型的 `multi_agent_reasoning_effort`，否则 `max`，再否则该模型最高的非 ultra 等级；`persistent` 映射为 `disabled` |
-| `prompt_cache_key` | 保留显式 `null` 和非空缓存键。缺省时按代理密钥生成稳定 UUID |
+| `prompt_cache_key` | 保留显式 `null` 和非空缓存键。缺省时按 `session-id`、`thread-id`、代理密钥派生 UUID 的顺序补齐 |
 | `input[].role="system"` | 改为 `developer` |
-| `instructions` 缺失或 `null` | 改为空字符串 |
+| `instructions` | 移除顶层字段。非空文本转为 developer 消息，排在 Lite 工具前缀之后或普通输入首位 |
+| `tool_choice`、`text.verbosity`、`reasoning.effort` | 缺省工具选择为 `auto`。已知模型补齐目录默认的详略和思考等级，保留 `text.format` |
+| `previous_response_id` | 非 null 时返回 `400 unsupported_previous_response_id`，HTTP 调用须提交完整历史 |
 | `web_search_preview`、`web_search_preview_2025_03_11` | 改为 `web_search` |
 | `service_tier` | 客户端显式传入时优先（`default` 视为不发送）；未传入时由控制面板 Fast mode 兜底写入 `priority`，Fast mode 关闭时取模型目录默认 tier（`gpt-6-sol`、`gpt-6-luna` 为 `priority`）。最终值按 Codex 模型目录过滤，模型不支持的 tier 会被丢弃；`flex` 始终保留；`x-codex-guardian: reviewer` 请求不发送 |
 | Responses Lite 工具与指令 | `input` 中没有 `additional_tools` 项时：`function`、`custom` 工具包进 `functions` namespace，与其他工具一起组成 `additional_tools` 项前置到 `input`。工具列表为空时省略该项。非空 `instructions` 转为 developer 消息。生成的前缀项带有由 `thread-id` 派生的稳定 id（`at_`、`msg_`），转换后删除顶层 `tools`、`instructions` |
@@ -239,7 +249,6 @@ data: {"type":"response.completed","response":{...}}
 以下字段会被删除：
 
 ```text
-previous_response_id
 prompt_cache_retention
 safety_identifier
 max_output_tokens
@@ -256,17 +265,17 @@ user
 
 服务会为转发到 Codex 的请求设置 `Authorization`、`User-Agent`、`session-id`、`thread-id`、`originator` 和 `X-Client-Request-Id`。其中：
 
-- `session-id` 和 `thread-id`：客户端显式传入时使用请求头值；否则使用 `prompt_cache_key` 或代理按 API KEY 生成的稳定 UUID。
+- `session-id` 和 `thread-id`：客户端显式传入时使用请求头值；只传一个时互相补齐，都缺失时使用 `prompt_cache_key` 或代理按 API KEY 生成的稳定 UUID。
 - `X-Client-Request-Id`：客户端显式传入 `x-client-request-id` 时使用该值；否则使用当前 `thread-id`。
 - `originator`：客户端显式传入时使用该值；否则为 `codex_cli_rs`。
-- `User-Agent`：客户端显式传入时原样转发；否则生成 `codex_cli_rs/<CODEX_CLI_VERSION>`（默认 `0.170.0`）。旧的 `USER_AGENT` 环境变量不再参与请求构造。
+- `User-Agent`：客户端显式传入时原样转发；否则生成 `codex_cli_rs/<CODEX_CLI_VERSION>`（默认 `0.177.3`）。旧的 `USER_AGENT` 环境变量不再参与请求构造。
 - `version`：客户端显式传入时原样转发。
-- `x-codex-routing-hint`：客户端显式传入时透传；否则按 `model=<slug>[;tier=<service_tier>]` 生成（`x-codex-guardian: reviewer` 请求不生成）。
+- `x-codex-routing-hint` 在 Responses 和 compact 请求中按最终请求体重建，格式为 `model=<slug>[;tier=<service_tier>]`。Guardian reviewer 会移除该头和服务层级。
 - `X-OpenAI-Fedramp: true`：凭证 id_token 标记为 FedRAMP 账号时附加。
-- `x-oai-attestation`、`x-openai-subagent`、`x-openai-memgen-request`、`x-codex-turn-state`、`x-codex-turn-metadata`、`x-codex-window-id`、`x-codex-parent-thread-id`、`x-codex-installation-id`、`x-codex-beta-features`、`x-codex-guardian`：存在时透传给上游。
+- `x-codex-exclude`、`x-codex-exclude-stream-fields`、`x-oai-attestation`、`x-openai-subagent`、`x-openai-memgen-request`、`x-codex-turn-state`、`x-codex-turn-metadata`、`x-codex-window-id`、`x-codex-parent-thread-id`、`x-codex-installation-id`、`x-codex-beta-features`、`x-codex-guardian`：存在时透传给上游。
 - 请求体 `Content-Encoding`：支持 `zstd`（Codex CLI 默认压缩方式，需要 Node.js 22.15+）、`gzip`、`deflate`、`br`；无法解压时返回 `415 unsupported_content_encoding`，请求体损坏或不是 JSON 对象时返回 `400 invalid_request_body`。
 - 上游响应头 `x-codex-turn-state`、`openai-model`、`x-reasoning-included`、`x-models-etag`、`x-request-id`、`x-codex-promo-message`、`x-codex-active-limit`、`x-codex-rate-limit-reached-type` 会原样返回给客户端。
-多凭据场景下，服务会按 Codex 会话头选择 Codex 凭据。粘连键只来自 `session-id`，没有该头时使用 `thread-id`；没有这两个请求头时保留原有按 `last_used_at` 选择凭据的行为。同一粘连键通常会落到同一凭据，凭据不可用或上游返回可轮换错误时才切换备用凭据。
+凭据选择按 `session-id`、`thread-id`、显式非空 `prompt_cache_key` 的顺序取首个可用值。三者都缺失时按最近使用时间等因素选择，自动生成的缓存键不参与凭据粘连。粘连只在候选池不变时稳定，不保证跨请求绑定同一账号。
 
 ## POST /v1/chat/completions
 
@@ -365,11 +374,11 @@ data: [DONE]
 | `reasoning_effort` | 转为 `reasoning.effort`，并携带 `include=["reasoning.encrypted_content"]` |
 | `prompt_cache_key` | 原样传给 Responses `prompt_cache_key` |
 
-Chat 转换基础字段：
+Chat 转换基础字段示例（非 Lite 模型）
 
 ```json
 {
-  "instructions": "",
+  "tool_choice": "auto",
   "parallel_tool_calls": true,
   "store": false
 }
@@ -380,7 +389,7 @@ Chat 转换基础字段：
 - 非流式响应会从 Codex `response.output` 中还原 `message.content`、`message.reasoning_content` 和 `message.tool_calls`。
 - 流式响应会把 `response.output_text.delta` 转成 `delta.content`，把 `response.reasoning_summary_text.delta` 转成 `delta.reasoning_content`。
 - 工具调用会从 Codex `function_call` 事件还原为 Chat Completions 的 `tool_calls`；如果请求时函数名因 Codex 长度限制被缩短，响应会恢复成客户端原始函数名。
-- 当响应包含工具调用时，`finish_reason` 为 `tool_calls`，否则为 `stop`。
+- 代理按 `item_id`、`call_id`、`output_index` 关联并行调用。工具参数仅在 done 或最终 output 中出现时，也会补齐缺失的参数。响应包含工具调用时，`finish_reason` 为 `tool_calls`，否则为 `stop`。
 - 流式错误在上游提供重试提示时包含 `error.retry_after`，单位为秒。
 
 ## GET /admin/health
@@ -479,7 +488,7 @@ curl "https://<vercel-domain>/admin/settings" \
 }
 ```
 
-`fastMode` 默认为 `true`。它只在客户端没有传 `service_tier` 时生效：开启时兜底写入 `service_tier="priority"`，关闭时使用模型目录的默认 tier（`gpt-6-sol`、`gpt-6-luna` 为 `priority`，其他模型不发送）；客户端显式传入的 `service_tier` 始终优先（`default` 视为不发送）。最终值会按 Codex 模型目录过滤，模型不支持的 tier 不会发送。多凭据部署会按 `session-id`、`thread-id` 做凭据粘连，以减少同一会话被轮转拆分成多套上游缓存键。
+`fastMode` 默认为 `true`。它只在普通客户端没有传 `service_tier` 时生效：开启时兜底写入 `service_tier="priority"`，关闭时使用模型目录的默认 tier（`gpt-6-sol`、`gpt-6-luna` 为 `priority`，其他模型不发送）；客户端显式传入的 `service_tier` 始终优先（`default` 视为不发送）。最终值会按 Codex 模型目录过滤，模型不支持的 tier 不会发送。多凭据部署会按 `session-id`、`thread-id` 或显式 `prompt_cache_key` 做凭据粘连，以减少同一会话被轮转拆分成多套上游缓存键。
 
 API KEY 和 ADMIN KEY 明文只用于写入，接口响应只返回脱敏后的 `display`。
 
@@ -585,10 +594,10 @@ curl -X POST "https://<vercel-domain>/admin/oauth/codex/complete" \
 
 - `code_verifier`（必填）：`start` 步骤返回的 PKCE verifier。
 - `redirect_url` 或 `code`（二选一）：完整回调地址，或仅授权码。
-- `state`（可选）：`start` 步骤返回的 state，用于校验回调地址中的 state 是否一致。
+- 使用完整回调 URL 时，必须同时提交 `start` 返回的 `state`，且回调中的 `state` 必须唯一并与之相同。手动粘贴纯授权码时只校验 PKCE。
 - `disabled`（可选）：导入后是否禁用该凭证，默认 `false`。
 
-响应在 `import` 结果基础上附带从 `id_token` 解析出的身份信息：
+响应在 `import` 结果基础上附带从 `id_token` 和访问令牌解析出的身份信息：
 
 ```json
 {
@@ -639,7 +648,7 @@ curl -X POST "https://<vercel-domain>/admin/credentials/import" \
 }
 ```
 
-`access_token` 和 `refresh_token` 必须提供；`id_token`、`account_id`、`email`、`expired`、`last_refresh`、`type` 可缺失或为空。额外根字段会被忽略；不支持 `token_data` 嵌套格式、API key 凭证或单条凭证自定义上游配置。
+同邮箱不同工作区按 `account_id` 区分。`access_token` 和 `refresh_token` 必须提供；`id_token`、`account_id`、`email`、`expired`、`last_refresh`、`type` 可缺失或为空。额外根字段会被忽略；不支持 `token_data` 嵌套格式、API key 凭证或单条凭证自定义上游配置。
 
 单条响应：
 
@@ -734,7 +743,7 @@ curl -X POST "https://<vercel-domain>/admin/credentials/<id>/refresh" \
 
 响应为刷新后的凭证状态。没有 `refresh_token` 或刷新后没有可用 `access_token` 的凭证会返回错误。
 
-OpenAI 的 `refresh_token` 是一次性的。刷新成功后，服务会保存上游返回的新 `refresh_token`。如果返回 `refresh_token_reused`，说明当前凭证已经失效，服务会自动停用这条凭证，需要通过控制面板 OAuth 登录或重新导入新的凭证 JSON 来获取可用凭证。
+导入时优先使用 `expired`，刷新时优先使用 `expires_in`，其次读取访问令牌的 `exp`。身份令牌的过期时间不参与计算。无有效期但有 `last_refresh` 时，距上次刷新满 8 天后尝试刷新。响应省略 `refresh_token` 时保留原值，返回新值时与访问令牌一起更新。首次交换和手动导入仍需提供刷新令牌。如果返回 `refresh_token_reused`，说明当前凭证已经失效，服务会自动停用这条凭证，需要通过控制面板 OAuth 登录或重新导入新的凭证 JSON 来获取可用凭证。
 
 ## DELETE /admin/credentials/{id}
 
@@ -756,6 +765,8 @@ curl -X DELETE "https://<vercel-domain>/admin/credentials/<id>" \
 ```
 
 ## GET /admin/usage/summary
+
+明细和所有汇总维度增加 `cacheWriteTokens` 与 `codexRolloutBudgetUnits`，分别读取 `usage.input_tokens_details.cache_write_tokens` 和 `usage.codex_rollout_budget_units`。预算单位允许小数，二者均不重复计入 `totalTokens`。历史记录默认填零。
 
 按小时聚合查看请求量和 token 用量。统计来自上游 `response.completed` 的 `usage` 字段，不保存请求正文或响应正文。
 
@@ -789,6 +800,8 @@ curl "https://<vercel-domain>/admin/usage/summary?from=2026-05-10T00:00:00Z" \
     "outputTokens": 500,
     "totalTokens": 1500,
     "cachedTokens": 300,
+    "cacheWriteTokens": 0,
+    "codexRolloutBudgetUnits": 0,
     "reasoningTokens": 120
   },
   "byHour": [],
@@ -803,6 +816,8 @@ curl "https://<vercel-domain>/admin/usage/summary?from=2026-05-10T00:00:00Z" \
       "outputTokens": 500,
       "totalTokens": 1500,
       "cachedTokens": 300,
+      "cacheWriteTokens": 0,
+      "codexRolloutBudgetUnits": 0,
       "reasoningTokens": 120
     }
   ]
@@ -853,6 +868,8 @@ curl "https://<vercel-domain>/admin/usage/events?limit=50" \
       "outputTokens": 50,
       "totalTokens": 150,
       "cachedTokens": 20,
+      "cacheWriteTokens": 0,
+      "codexRolloutBudgetUnits": 0,
       "reasoningTokens": 10
     }
   ]

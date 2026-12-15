@@ -70,6 +70,8 @@ export function buildCodexRequestHeaders(
   copyHeader(request.headers, headers, "X-Codex-Parent-Thread-Id");
   copyHeader(request.headers, headers, "X-Codex-Installation-Id");
   copyHeader(request.headers, headers, "X-Codex-Beta-Features");
+  copyHeader(request.headers, headers, "X-Codex-Exclude");
+  copyHeader(request.headers, headers, "X-Codex-Exclude-Stream-Fields");
   copyHeader(request.headers, headers, "X-Codex-Routing-Hint");
   copyHeader(request.headers, headers, "X-Codex-Guardian");
   copyHeader(request.headers, headers, "X-Client-Request-Id");

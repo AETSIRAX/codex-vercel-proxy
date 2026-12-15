@@ -5,8 +5,8 @@ export interface SseDataEvent {
   data: string;
 }
 
-export async function* readSseData(stream: ReadableStream<Uint8Array>): AsyncGenerator<SseDataEvent> {
-  yield* readSseDataFromReader(stream.getReader());
+export async function* readSseData(stream: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<SseDataEvent> {
+  yield* readSseDataFromReader(stream.getReader(), signal);
 }
 
 // Reading through a caller-owned reader lets the caller cancel the upstream
@@ -14,14 +14,28 @@ export async function* readSseData(stream: ReadableStream<Uint8Array>): AsyncGen
 // same way a normal EOF does.
 export async function* readSseDataFromReader(
   reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+  idleMs = 120_000,
 ): AsyncGenerator<SseDataEvent> {
   const decoder = new TextDecoder();
   let buffer = "";
   let dataLines: string[] = [];
+  let finished = false;
+  let timeout: DOMException | undefined;
+  const cancel = (): void => { void reader.cancel(timeout ?? signal?.reason).catch(() => undefined); };
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      const timer = setTimeout(() => {
+        timeout = new DOMException("upstream stream idle timeout", "TimeoutError");
+        cancel();
+      }, idleMs);
+      const { done, value } = await reader.read().finally(() => clearTimeout(timer));
+      signal?.throwIfAborted();
+      if (timeout) throw timeout;
       if (done) {
+        finished = true;
         break;
       }
       buffer += decoder.decode(value, { stream: true });
@@ -53,6 +67,8 @@ export async function* readSseDataFromReader(
       yield { data: dataLines.join("\n") };
     }
   } finally {
+    signal?.removeEventListener("abort", cancel);
+    if (!finished) cancel();
     reader.releaseLock();
   }
 }

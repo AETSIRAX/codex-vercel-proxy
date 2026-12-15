@@ -1,144 +1,17 @@
-import {
-  collectOutputItem,
-  emptyUpstreamBodyResponse,
-  fetchCodexWithRotation,
-  extractResponseText,
-  isResponseCompletionEvent,
-  patchCompletedOutput,
-  recordClientCancelled,
-  reportResponseStreamError,
-  resolveRequestIdentity,
-  responseMetadataHeaders,
-  responseObject,
-  responseStreamError,
-  streamErrorResponse,
-  sseResponseHeaders,
-  STREAM_TRUNCATED_MESSAGE,
-  type OutputItem,
-} from "./codex.js";
-import { isResponsesLiteModel, prepareCodexPayload } from "./codex-payload.js";
+import { proxyResponses, type ChatAdapter, type Emit } from "./codex.js";
+import { isResponsesLiteModel } from "./codex-payload.js";
 import { resolveChatVerbosity } from "./chat-payload.js";
 import { ToolCallTracker, toolCallKeysFromEvent } from "./chat-stream-tools.js";
-import {
-  credentialManager,
-  scheduleCredentialRateLimitUpdate,
-  scheduleCredentialSuccessUpdate,
-} from "./credential-manager.js";
 import { configuredModels, type AppEnv } from "./env.js";
-import { settingsStore } from "./settings.js";
-import { encodeSseData, parseSseJson, readSseData, readSseDataFromReader } from "./sse.js";
-import type { JsonObject, JsonValue, SelectedCredential } from "./types.js";
-import { createUsageContext, extractTokenUsage, scheduleUsageRecord, type UsageContext } from "./usage.js";
-import { contentStringValue, errorResponse, isRecord, jsonResponse, normalizeErrorMessage, stringValue } from "./utils.js";
+import type { JsonObject, JsonValue } from "./types.js";
+import { extractTokenUsage } from "./usage.js";
+import { contentStringValue, isRecord, stringValue } from "./utils.js";
 
 export async function proxyChatCompletions(request: Request, env: AppEnv, input: JsonObject): Promise<Response> {
-  const wantsStream = input.stream === true;
-  const originalToolNameMap = buildShortNameMap(functionToolNames(input.tools));
-  const settings = await settingsStore(env).getSettings();
-  const responsesInput = chatToResponses(input, originalToolNameMap, env);
-  const identity = await resolveRequestIdentity(request, responsesInput);
-  const responsesPayload = await prepareCodexPayload(responsesInput, true, settings, identity);
-  const modelName = stringValue(responsesPayload.model) ?? "unknown";
-  const usageContext = createUsageContext(request, {
-    endpoint: "/v1/chat/completions",
-    model: modelName,
-    stream: wantsStream,
-  });
-  const upstream = await fetchCodexWithRotation(request, env, responsesPayload, true, identity);
-  if (upstream instanceof Response) {
-    scheduleUsageRecord(env, usageContext, {
-      statusCode: upstream.status,
-      errorCode: upstream.status === 503 ? "credential_unavailable" : "upstream_error",
-    });
-    return upstream;
-  }
-  if (wantsStream) {
-    const includeUsage = isRecord(input.stream_options) && input.stream_options.include_usage === true;
-    return streamChat(
-      upstream.response,
-      modelName,
-      originalToolNameMap,
-      env,
-      upstream.credential,
-      usageContext,
-      includeUsage,
-    );
-  }
-  if (!upstream.response.body) {
-    await credentialManager(env).reportResult(upstream.credential.id, {
-      ok: false,
-      status: 502,
-      message: "upstream response body is empty",
-    });
-    scheduleUsageRecord(env, usageContext, {
-      credential: upstream.credential,
-      statusCode: 502,
-      errorCode: "bad_upstream_response",
-    });
-    return errorResponse(502, "upstream response body is empty", "bad_upstream_response");
-  }
-  const outputItems: OutputItem[] = [];
-  let completed: JsonObject | undefined;
-  try {
-    for await (const event of readSseData(upstream.response.body)) {
-      const parsed = parseSseJson(event.data);
-      if (parsed) {
-        collectOutputItem(parsed, outputItems);
-      }
-      if (parsed) {
-        const streamError = responseStreamError(parsed, upstream.response.headers);
-        if (streamError) {
-          await reportResponseStreamError(env, upstream.credential, upstream.response, streamError);
-          scheduleUsageRecord(env, usageContext, {
-            credential: upstream.credential,
-            statusCode: streamError.status,
-            errorCode: streamError.code,
-          });
-          return streamErrorResponse(streamError);
-        }
-      }
-      if (parsed && isResponseCompletionEvent(parsed)) {
-        completed = patchCompletedOutput(parsed, outputItems);
-        break;
-      }
-    }
-  } catch (error) {
-    await credentialManager(env).reportResult(upstream.credential.id, {
-      ok: false,
-      status: 502,
-      message: normalizeErrorMessage(error),
-    });
-    scheduleUsageRecord(env, usageContext, {
-      credential: upstream.credential,
-      statusCode: 502,
-      errorCode: "bad_upstream_response",
-    });
-    return errorResponse(502, normalizeErrorMessage(error), "bad_upstream_response");
-  }
-  if (!completed) {
-    await credentialManager(env).reportResult(upstream.credential.id, {
-      ok: false,
-      status: 502,
-      message: "upstream stream ended before response.completed",
-    });
-    scheduleUsageRecord(env, usageContext, {
-      credential: upstream.credential,
-      statusCode: 502,
-      errorCode: "bad_upstream_response",
-    });
-    return errorResponse(502, "upstream stream ended before response.completed", "bad_upstream_response");
-  }
-  const responseValue = responseObject(completed);
-  scheduleCredentialSuccessUpdate(env, upstream.credential.id, upstream.response.status);
-  scheduleUsageRecord(env, usageContext, {
-    credential: upstream.credential,
-    response: responseValue,
-    statusCode: upstream.response.status,
-  });
-  scheduleCredentialRateLimitUpdate(env, upstream.credential);
-  return jsonResponse(responseToChat(responseValue, modelName, originalToolNameMap), {
-    headers: responseMetadataHeaders(upstream.response),
-  });
+  const names = buildShortNameMap(functionToolNames(input.tools));
+  const payload = chatToResponses(input, names, env);
+  const includeUsage = isRecord(input.stream_options) && input.stream_options.include_usage === true;
+  return proxyResponses(request, env, payload, chatAdapter(String(payload.model), names, includeUsage));
 }
 
 function chatToResponses(input: JsonObject, originalToolNameMap: Map<string, string>, env: AppEnv): JsonObject {
@@ -177,7 +50,6 @@ function chatToResponses(input: JsonObject, originalToolNameMap: Map<string, str
   const payload: JsonObject = {
     model: modelName,
     input: responseInput,
-    instructions: "",
     stream: input.stream === true,
     parallel_tool_calls: input.parallel_tool_calls !== false,
     store: false,
@@ -189,6 +61,7 @@ function chatToResponses(input: JsonObject, originalToolNameMap: Map<string, str
   }
   applyTextFormat(input, payload);
   copyJsonField(input, payload, "prompt_cache_key");
+  copyJsonField(input, payload, "previous_response_id");
   copyJsonField(input, payload, "service_tier");
   const tools = convertChatTools(input.tools, originalToolNameMap);
   if (tools.length > 0) {
@@ -585,231 +458,95 @@ function restoreToolName(name: string, nameMap: Map<string, string>): string {
   return name;
 }
 
-async function streamChat(
-  response: Response,
-  model: JsonValue | undefined,
-  nameMap: Map<string, string>,
-  env: AppEnv,
-  credential: SelectedCredential,
-  usageContext: UsageContext,
-  includeUsage: boolean,
-): Promise<Response> {
-  const manager = credentialManager(env);
-  const upstreamBody = response.body;
-  if (!upstreamBody) {
-    return emptyUpstreamBodyResponse(manager, credential, env, usageContext);
-  }
-  const headers = sseResponseHeaders(response.headers);
-  const modelName = typeof model === "string" ? model : "unknown";
+function chatAdapter(model: string, names: Map<string, string>, includeUsage: boolean): ChatAdapter {
   const id = `chatcmpl-${crypto.randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
-  const reader = upstreamBody.getReader();
-  let cancelled = false;
-  const body = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const push = (value: string | JsonObject): void => {
-        if (!cancelled) {
-          controller.enqueue(encodeSseData(value));
-        }
-      };
-      // The client may cancel while a failure report is awaited; closing a
-      // cancelled stream throws, so only close what is still open.
-      const finish = (): void => {
-        if (!cancelled) {
-          controller.close();
-        }
-      };
-      const delta = (payload: JsonObject, finishReason: string | null = null): void => {
-        push(chatDelta(id, created, modelName, payload, finishReason));
-      };
-      const fail = (message: string, code: string, retryAfterSeconds?: number): void => {
-        push(chatError(message, code, retryAfterSeconds));
-        push("[DONE]");
-      };
-      const toolCalls = new ToolCallTracker();
-      const outputItems: OutputItem[] = [];
-      let emittedContent = false;
-      let completedSeen = false;
-      let terminalErrorSeen = false;
-      delta({ role: "assistant" });
-      try {
-        for await (const event of readSseDataFromReader(reader)) {
-          if (cancelled) {
-            break;
+  const tracker = new ToolCallTracker();
+  let content = "";
+  let reasoning = "";
+  const delta = (emit: Emit, payload: JsonObject, finishReason: string | null = null): void => {
+    emit(chatDelta(id, created, model, payload, finishReason));
+  };
+
+  function tool(event: JsonObject, emit: Emit): void {
+    const item = isRecord(event.item) ? event.item : undefined;
+    if (item && item.type !== "function_call") return;
+    const keys = toolCallKeysFromEvent(event);
+    const slot = tracker.resolve(keys) ?? tracker.add(keys);
+    if (event.type === "response.function_call_arguments.delta") {
+      slot.argumentsText += contentStringValue(event.delta) ?? "";
+    } else {
+      // done and completed are snapshots. Emit only a missing suffix, never a
+      // second copy of the arguments or a second announcement.
+      const snapshot = contentStringValue(item?.arguments ?? event.arguments);
+      if (snapshot?.startsWith(slot.argumentsText)) slot.argumentsText = snapshot;
+    }
+    const args = slot.argumentsText.slice(slot.sentLength);
+    if (!slot.announced) {
+      if (!item) return; // Buffer early argument deltas until identity arrives.
+      const call = toolCallFromCodexItem({ ...item, arguments: args }, slot.index, names);
+      delta(emit, { tool_calls: [call] });
+      slot.announced = true;
+    } else if (args) {
+      delta(emit, { tool_calls: [{ index: slot.index, function: { arguments: args } }] });
+    }
+    slot.sentLength = slot.argumentsText.length;
+  }
+
+  return {
+    aggregate: (response) => responseToChat(response, model, names),
+    start: (emit) => delta(emit, { role: "assistant" }),
+    event(event, emit) {
+      const text = contentStringValue(event.delta);
+      switch (event.type) {
+        case "response.reasoning_summary_text.delta":
+          if (text) {
+            reasoning += text;
+            delta(emit, { reasoning_content: text });
           }
-          const parsed = parseSseJson(event.data);
-          if (!parsed) {
-            continue;
+          break;
+        case "response.output_text.delta":
+          if (text) {
+            content += text;
+            delta(emit, { content: text });
           }
-          collectOutputItem(parsed, outputItems);
-          const streamError = responseStreamError(parsed, response.headers);
-          if (streamError) {
-            terminalErrorSeen = true;
-            await reportResponseStreamError(env, credential, response, streamError);
-            scheduleUsageRecord(env, usageContext, {
-              credential,
-              statusCode: streamError.status,
-              errorCode: streamError.code,
-            });
-            fail(streamError.message, streamError.code, streamError.retryAfterSeconds);
-            break;
-          }
-          if (parsed.type === "response.reasoning_summary_text.delta") {
-            const text = contentStringValue(parsed.delta);
-            if (text !== undefined) {
-              delta({ reasoning_content: text });
-            }
-            continue;
-          }
-          if (parsed.type === "response.output_text.delta") {
-            const text = contentStringValue(parsed.delta);
-            if (text !== undefined && text !== "") {
-              emittedContent = true;
-              delta({ content: text });
-            }
-            continue;
-          }
-          if (parsed.type === "response.output_item.added") {
-            const item = isRecord(parsed.item) ? parsed.item : undefined;
-            if (!item || item.type !== "function_call") {
-              continue;
-            }
-            const slot = toolCalls.add(toolCallKeysFromEvent(parsed));
-            slot.announced = true;
-            delta({
-              tool_calls: [
-                {
-                  index: slot.index,
-                  id: stringValue(item.call_id) ?? stringValue(item.id) ?? "",
-                  type: "function",
-                  function: {
-                    name: restoreToolName(contentStringValue(item.name) ?? "", nameMap),
-                    arguments: "",
-                  },
-                },
-              ],
-            });
-            continue;
-          }
-          if (parsed.type === "response.function_call_arguments.delta") {
-            const keys = toolCallKeysFromEvent(parsed);
-            const slot = toolCalls.resolve(keys) ?? toolCalls.add(keys);
-            slot.argumentsSent = true;
-            delta({
-              tool_calls: [{ index: slot.index, function: { arguments: contentStringValue(parsed.delta) ?? "" } }],
-            });
-            continue;
-          }
-          if (parsed.type === "response.function_call_arguments.done") {
-            const keys = toolCallKeysFromEvent(parsed);
-            const slot = toolCalls.resolve(keys) ?? toolCalls.add(keys);
-            if (slot.argumentsSent) {
-              continue;
-            }
-            slot.argumentsSent = true;
-            delta({
-              tool_calls: [{ index: slot.index, function: { arguments: contentStringValue(parsed.arguments) ?? "" } }],
-            });
-            continue;
-          }
-          if (parsed.type === "response.output_item.done") {
-            const item = isRecord(parsed.item) ? parsed.item : undefined;
-            if (!item || item.type !== "function_call") {
-              continue;
-            }
-            const keys = toolCallKeysFromEvent(parsed);
-            const existing = toolCalls.find(keys);
-            if (existing?.announced) {
-              continue;
-            }
-            // Either the call never had an "added" event, or its arguments
-            // arrived before it was announced: emit the identity now.
-            const slot = existing ?? toolCalls.add(keys);
-            const argumentsText = slot.argumentsSent ? "" : (contentStringValue(item.arguments) ?? "");
-            slot.announced = true;
-            slot.argumentsSent = true;
-            delta({
-              tool_calls: [
-                {
-                  index: slot.index,
-                  id: stringValue(item.call_id) ?? stringValue(item.id) ?? "",
-                  type: "function",
-                  function: {
-                    name: restoreToolName(contentStringValue(item.name) ?? "", nameMap),
-                    arguments: argumentsText,
-                  },
-                },
-              ],
-            });
-            continue;
-          }
-          if (isResponseCompletionEvent(parsed)) {
-            const completed = patchCompletedOutput(parsed, outputItems);
-            const responseValue = responseObject(completed);
-            completedSeen = true;
-            scheduleCredentialSuccessUpdate(env, credential.id, response.status);
-            scheduleUsageRecord(env, usageContext, {
-              credential,
-              response: responseValue,
-              statusCode: response.status,
-            });
-            scheduleCredentialRateLimitUpdate(env, credential);
-            if (!emittedContent) {
-              const text = extractResponseText(responseValue);
-              if (text !== "") {
-                delta({ content: text });
-              }
-            }
-            delta({}, toolCalls.count > 0 ? "tool_calls" : "stop");
-            if (includeUsage) {
-              // OpenAI sends usage as a trailing chunk with an empty choices list.
-              push({ id, object: "chat.completion.chunk", created, model: modelName, choices: [], usage: chatUsage(responseValue) });
-            }
-            push("[DONE]");
-            break;
-          }
-        }
-      } catch (error) {
-        if (cancelled) {
-          recordClientCancelled(env, usageContext, credential);
-          return;
-        }
-        const message = normalizeErrorMessage(error);
-        await manager.reportResult(credential.id, { ok: false, status: 502, message });
-        scheduleUsageRecord(env, usageContext, {
-          credential,
-          statusCode: 502,
-          errorCode: "bad_upstream_response",
-        });
-        fail(message, "bad_upstream_response");
-        finish();
-        return;
+          break;
+        case "response.output_item.added":
+        case "response.output_item.done":
+          if (isRecord(event.item)) tool(event, emit);
+          break;
+        case "response.function_call_arguments.delta":
+        case "response.function_call_arguments.done":
+          tool(event, emit);
+          break;
       }
-      if (cancelled) {
-        recordClientCancelled(env, usageContext, credential);
-        return;
-      }
-      if (!completedSeen && !terminalErrorSeen) {
-        await manager.reportResult(credential.id, {
-          ok: false,
-          status: 502,
-          message: STREAM_TRUNCATED_MESSAGE,
-        });
-        scheduleUsageRecord(env, usageContext, {
-          credential,
-          statusCode: 502,
-          errorCode: "bad_upstream_response",
-        });
-        fail(STREAM_TRUNCATED_MESSAGE, "bad_upstream_response");
-      }
-      finish();
     },
-    async cancel(reason) {
-      cancelled = true;
-      await reader.cancel(reason).catch(() => undefined);
+    complete(response, emit) {
+      const output = chatOutputFromResponse(response, names);
+      if (output.reasoning.startsWith(reasoning) && output.reasoning.length > reasoning.length) {
+        delta(emit, { reasoning_content: output.reasoning.slice(reasoning.length) });
+      }
+      if (output.content.startsWith(content) && output.content.length > content.length) {
+        delta(emit, { content: output.content.slice(content.length) });
+      }
+      if (Array.isArray(response.output)) {
+        response.output.forEach((item, index) => {
+          if (isRecord(item) && item.type === "function_call") tool({ item, output_index: index }, emit);
+        });
+      }
+      delta(emit, {}, tracker.count > 0 ? "tool_calls" : "stop");
+      if (includeUsage) {
+        emit({ id, object: "chat.completion.chunk", created, model, choices: [], usage: chatUsage(response) });
+      }
+      emit("[DONE]");
     },
-  });
-  return new Response(body, { status: response.status, headers });
+    error(error, emit) {
+      const chunk = chatError(error.message, error.code, error.retryAfterSeconds);
+      if (error.partial) chunk.response = error.partial;
+      emit(chunk);
+      emit("[DONE]");
+    },
+  };
 }
 
 function chatDelta(
@@ -835,8 +572,13 @@ function chatUsage(response: JsonValue): JsonObject {
     completion_tokens: usage.outputTokens,
     total_tokens: usage.totalTokens,
   };
-  if (usage.hasCachedTokens) {
-    usageOut.prompt_tokens_details = { cached_tokens: usage.cachedTokens };
+  if (usage.hasCachedTokens || usage.cacheWriteTokens) {
+    const details: JsonObject = { cached_tokens: usage.cachedTokens };
+    if (usage.cacheWriteTokens) details.cache_write_tokens = usage.cacheWriteTokens;
+    usageOut.prompt_tokens_details = details;
+  }
+  if (usage.codexRolloutBudgetUnits) {
+    usageOut.codex_rollout_budget_units = usage.codexRolloutBudgetUnits;
   }
   if (usage.hasReasoningTokens) {
     usageOut.completion_tokens_details = { reasoning_tokens: usage.reasoningTokens };

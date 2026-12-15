@@ -15,8 +15,8 @@ export interface ToolCallSlot {
   index: number;
   // A chunk carrying id / type / function.name was emitted for this call.
   announced: boolean;
-  // Arguments were already streamed (or sent whole), so later copies are skipped.
-  argumentsSent: boolean;
+  argumentsText: string;
+  sentLength: number;
 }
 
 export function toolCallKeysFromEvent(event: JsonObject): ToolCallKeys {
@@ -24,7 +24,7 @@ export function toolCallKeysFromEvent(event: JsonObject): ToolCallKeys {
   return {
     itemId: stringValue(event.item_id) ?? stringValue(item?.id),
     outputIndex: numberValue(event.output_index),
-    callId: stringValue(item?.call_id),
+    callId: stringValue(event.call_id) ?? stringValue(item?.call_id),
   };
 }
 
@@ -40,8 +40,13 @@ export class ToolCallTracker {
   }
 
   add(keys: ToolCallKeys): ToolCallSlot {
-    const slot: ToolCallSlot = { index: this.nextIndex, announced: false, argumentsSent: false };
+    const slot: ToolCallSlot = { index: this.nextIndex, announced: false, argumentsText: "", sentLength: 0 };
     this.nextIndex += 1;
+    this.last = slot;
+    return this.bind(slot, keys);
+  }
+
+  private bind(slot: ToolCallSlot, keys: ToolCallKeys): ToolCallSlot {
     if (keys.itemId !== undefined) {
       this.byItemId.set(keys.itemId, slot);
     }
@@ -51,7 +56,6 @@ export class ToolCallTracker {
     if (keys.outputIndex !== undefined) {
       this.byOutputIndex.set(keys.outputIndex, slot);
     }
-    this.last = slot;
     return slot;
   }
 
@@ -69,7 +73,7 @@ export class ToolCallTracker {
   resolve(keys: ToolCallKeys): ToolCallSlot | undefined {
     const found = this.find(keys);
     if (found !== undefined) {
-      return found;
+      return this.bind(found, keys);
     }
     const keyed = keys.itemId !== undefined || keys.callId !== undefined || keys.outputIndex !== undefined;
     return keyed ? undefined : this.last;

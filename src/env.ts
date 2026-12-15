@@ -19,7 +19,7 @@ export interface AppEnv {
 
 export const CHATGPT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 // Matches the upstream release used for the model catalog snapshot.
-export const DEFAULT_CODEX_CLI_VERSION = "0.170.0";
+export const DEFAULT_CODEX_CLI_VERSION = "0.177.3";
 
 export function loadEnv(): AppEnv {
   return process.env;

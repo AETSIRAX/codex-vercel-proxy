@@ -1,6 +1,6 @@
 import { userAgent, type AppEnv } from "./env.js";
 import type { RateLimitSnapshot, RateLimitWindowSnapshot, SelectedCredential } from "./types.js";
-import { booleanValue, isRecord, normalizeErrorMessage, numberValue, stringValue } from "./utils.js";
+import { booleanValue, isRecord, numberValue, stringValue } from "./utils.js";
 
 const CHATGPT_RATE_LIMIT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const USAGE_LIMIT_ERROR_TYPES = new Set(["usage_limit_reached", "usage_not_included"]);
@@ -25,20 +25,20 @@ export async function fetchCredentialRateLimits(
   if (credential.fedramp) {
     headers.set("X-OpenAI-Fedramp", "true");
   }
-  const response = await fetch(url, { method: "GET", headers });
+  const response = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(15_000) });
   const headerSnapshots = parseRateLimitHeaders(response.headers);
   const body = await response.text();
   if (!response.ok) {
-    throw new Error(`rate limit fetch failed with HTTP ${response.status}: ${body.slice(0, 500)}`);
+    throw new Error(`rate limit fetch failed with HTTP ${response.status}`);
   }
 
   let payloadSnapshots: RateLimitSnapshot[] = [];
   if (body.trim() !== "") {
     try {
       payloadSnapshots = parseRateLimitPayload(JSON.parse(body));
-    } catch (error) {
+    } catch {
       if (headerSnapshots.length === 0) {
-        throw new Error(`rate limit response was not valid JSON: ${normalizeErrorMessage(error)}`);
+        throw new Error("rate limit response was not valid JSON");
       }
     }
   }

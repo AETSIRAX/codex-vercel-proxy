@@ -1,12 +1,13 @@
 import {
   defaultServiceTier,
   isResponsesLiteModel,
+  lookupCodexModel,
   reasoningEffortForRequest,
   supportedServiceTiers,
 } from "./codex-models.js";
 import type { ProxySettings } from "./settings.js";
 import type { JsonObject, JsonValue } from "./types.js";
-import { isRecord, stringValue, uuidV5 } from "./utils.js";
+import { RequestBodyError, isRecord, stringValue, uuidV5 } from "./utils.js";
 
 export { isResponsesLiteModel } from "./codex-models.js";
 
@@ -21,6 +22,8 @@ export interface PayloadOptions {
   // Guardian reviewer requests (x-codex-guardian: reviewer) never carry a
   // service tier or routing hint in Codex.
   guardianReviewer?: boolean;
+  native?: boolean;
+  lite?: boolean;
 }
 
 // Responses Lite models (see codex-models.ts) use the upstream "responses lite"
@@ -34,6 +37,21 @@ const SERVICE_TIER_FLEX = "flex";
 const FAST_MODE_SERVICE_TIER = "priority";
 const NUMERIC_REASONING_EFFORT_PATTERN = /^\d+$/;
 
+function hasToolHistory(input: JsonValue | undefined): boolean {
+  return Array.isArray(input) && input.some((item) => isRecord(item) && item.type === "additional_tools");
+}
+
+// These hints only control serialization. Never use them for authentication.
+export function responsesOptions(request: Request, input: JsonObject): PayloadOptions {
+  const explicitLite = request.headers.get("x-openai-internal-codex-responses-lite") === "true";
+  const history = hasToolHistory(input.input);
+  const model = stringValue(input.model);
+  const native = explicitLite || history ||
+    (isRecord(input.client_metadata) && (request.headers.has("thread-id") || request.headers.has("session-id")));
+  // Non-Lite Guardian replay can also carry additional_tools.
+  return { native, lite: explicitLite || isResponsesLiteModel(model) || (history && !lookupCodexModel(model)) };
+}
+
 export async function prepareCodexPayload(
   input: JsonObject,
   forceStream: boolean,
@@ -41,7 +59,12 @@ export async function prepareCodexPayload(
   identity: PayloadIdentity = {},
   options: PayloadOptions = {},
 ): Promise<JsonObject> {
+  if (input.previous_response_id != null) {
+    throw new RequestBodyError(400, "unsupported_previous_response_id", "Send full input history instead of previous_response_id over HTTP");
+  }
   const payload = structuredClone(input) as JsonObject;
+  const native = options.native === true;
+  const lite = options.lite ?? isResponsesLiteModel(stringValue(input.model));
   if (typeof payload.input === "string") {
     payload.input = [{ type: "message", role: "user", content: [{ type: "input_text", text: payload.input }] }];
   }
@@ -49,7 +72,9 @@ export async function prepareCodexPayload(
     payload.stream = true;
   }
   payload.store = false;
-  payload.parallel_tool_calls = input.parallel_tool_calls !== false;
+  if (!native) {
+    payload.parallel_tool_calls = input.parallel_tool_calls !== false;
+  }
   delete payload.previous_response_id;
   delete payload.prompt_cache_retention;
   delete payload.safety_identifier;
@@ -61,21 +86,32 @@ export async function prepareCodexPayload(
   delete payload.truncation;
   delete payload.context_management;
   delete payload.user;
-  applyServiceTier(payload, stringValue(input.service_tier), settings, options.guardianReviewer === true);
-  if (payload.prompt_cache_key !== null && identity.promptCacheKey !== undefined) {
-    payload.prompt_cache_key = identity.promptCacheKey;
-  }
-  normalizeResponsesInputRoles(payload);
-  normalizeCodexBuiltinTools(payload);
-  if (!("instructions" in payload) || payload.instructions === null) {
-    payload.instructions = "";
+  if (native) {
+    // The client has already applied the account-specific remote catalog.
+    if (options.guardianReviewer || payload.service_tier === SERVICE_TIER_DEFAULT_REQUEST_VALUE) {
+      delete payload.service_tier;
+    }
+  } else {
+    applyServiceTier(payload, stringValue(input.service_tier), settings, options.guardianReviewer === true);
+    if (payload.prompt_cache_key !== null && identity.promptCacheKey !== undefined) {
+      payload.prompt_cache_key = identity.promptCacheKey;
+    }
+    const model = lookupCodexModel(stringValue(payload.model));
+    if (model) {
+      const reasoning = isRecord(payload.reasoning) ? payload.reasoning : {};
+      payload.reasoning = { effort: model.defaultReasoningEffort, ...reasoning };
+      const text = isRecord(payload.text) ? payload.text : {};
+      payload.text = { verbosity: model.defaultVerbosity ?? "low", ...text };
+    }
+    payload.tool_choice ??= "auto";
+    if (!lite) payload.tools ??= [];
+    normalizeResponsesInputRoles(payload);
+    normalizeCodexBuiltinTools(payload);
+    normalizeStreamOptions(payload);
+    normalizeReasoningInclude(payload);
   }
   normalizeReasoningEffort(payload);
-  normalizeStreamOptions(payload);
-  if (isResponsesLiteModel(stringValue(payload.model))) {
-    await applyResponsesLiteFormat(payload, identity.threadId);
-  }
-  normalizeReasoningInclude(payload);
+  await applyPromptFormat(payload, identity.threadId, lite, native);
   return payload;
 }
 
@@ -113,9 +149,7 @@ function applyServiceTier(
 // store=false across turns, whether or not the request carries a reasoning block.
 function normalizeReasoningInclude(payload: JsonObject): void {
   const include = Array.isArray(payload.include) ? payload.include : [];
-  const filtered = include.filter((item) => item !== "reasoning.encrypted_content") as JsonValue[];
-  filtered.push("reasoning.encrypted_content");
-  payload.include = filtered;
+  payload.include = [...new Set([...include, "reasoning.encrypted_content"])];
 }
 
 // "ultra" and "persistent" are codex client-side reasoning levels; the wire value
@@ -144,27 +178,24 @@ function normalizeStreamOptions(payload: JsonObject): void {
   delete payload.stream_options;
 }
 
-async function applyResponsesLiteFormat(payload: JsonObject, threadId: string | undefined): Promise<void> {
-  payload.parallel_tool_calls = false;
-  // The lite upstream rejects requests without reasoning.context "all_turns".
-  const reasoning = isRecord(payload.reasoning) ? payload.reasoning : {};
-  if (reasoning.context === undefined) {
-    reasoning.context = "all_turns";
-  }
-  payload.reasoning = reasoning;
-  const input = Array.isArray(payload.input) ? payload.input : undefined;
-  if (input !== undefined) {
-    stripImageDetails(input);
-  }
-  if (input === undefined || input.some((item) => isRecord(item) && item.type === "additional_tools")) {
-    // Lite-aware clients (Codex itself) already shaped the input.
-    dropEmptyInstructions(payload);
-    return;
-  }
-  const tools = buildResponsesLiteTools(Array.isArray(payload.tools) ? payload.tools : []);
+async function applyPromptFormat(
+  payload: JsonObject, threadId: string | undefined, lite: boolean, native: boolean,
+): Promise<void> {
+  const input = Array.isArray(payload.input) ? payload.input : [];
   const instructions = typeof payload.instructions === "string" ? payload.instructions : "";
-  delete payload.tools;
   delete payload.instructions;
+  let tools: JsonValue[] = [];
+  if (lite) {
+    payload.parallel_tool_calls = false;
+    const reasoning = isRecord(payload.reasoning) ? payload.reasoning : {};
+    payload.reasoning = { ...reasoning, context: "all_turns" };
+    stripImageDetails(input);
+    // Native history can contain multiple tool updates and deferred top-level tools.
+    if (!native && !hasToolHistory(input)) {
+      tools = buildResponsesLiteTools(Array.isArray(payload.tools) ? payload.tools : []);
+      delete payload.tools;
+    }
+  }
   if (tools.length === 0 && instructions === "") {
     return;
   }
@@ -191,7 +222,10 @@ async function applyResponsesLiteFormat(payload: JsonObject, threadId: string | 
     }
     prefix.push(message);
   }
-  input.unshift(...prefix);
+  const first = input[0];
+  const offset = lite && isRecord(first) && first.type === "additional_tools" ? 1 : 0;
+  input.splice(offset, 0, ...prefix);
+  payload.input = input;
 }
 
 // Mirrors codex-tools create_tools_json_for_responses_lite: function and custom
@@ -229,12 +263,6 @@ function buildResponsesLiteTools(tools: JsonValue[]): JsonValue[] {
     out.splice(namespaceIndex, 0, namespace);
   }
   return out;
-}
-
-function dropEmptyInstructions(payload: JsonObject): void {
-  if (typeof payload.instructions !== "string" || payload.instructions === "") {
-    delete payload.instructions;
-  }
 }
 
 function stripImageDetails(items: JsonValue[]): void {

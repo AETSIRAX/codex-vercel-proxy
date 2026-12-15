@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildAuthUrl,
+  completeCodexOAuth,
   generateCodeChallenge,
   generateCodeVerifier,
   generateState,
@@ -89,4 +90,37 @@ test("parseCallbackInput rejects a URL without a code", () => {
 
 test("parseCallbackInput rejects empty input", () => {
   assert.throws(() => parseCallbackInput("   "), /required/);
+});
+
+test("full callbacks require one matching state before exchanging any code", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ access_token: "a", refresh_token: "r" }));
+  const url = "http://127.0.0.1:1455/auth/callback?code=abc";
+  const input = { redirectUrl: url, codeVerifier: "verifier", expectedState: "valid" };
+  await assert.rejects(completeCodexOAuth(input), /state mismatch/);
+  await assert.rejects(completeCodexOAuth({ ...input, redirectUrl: url + "&state=other" }), /state mismatch/);
+  await assert.rejects(completeCodexOAuth({ ...input, redirectUrl: url + "&state=valid", expectedState: undefined }), /state mismatch/);
+  await assert.rejects(completeCodexOAuth({ ...input, redirectUrl: url + "&state=valid&state=other" }), /ambiguous/);
+  assert.equal(fetch.mock.callCount(), 0);
+  await completeCodexOAuth({ ...input, redirectUrl: url + "&state=valid" });
+  await completeCodexOAuth({ ...input, redirectUrl: "abc" });
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("identity can come from profile but expiration always belongs to the access token", async (t) => {
+  const token = (claims: object) => "x." + base64UrlEncode(textToBytes(JSON.stringify(claims))) + ".y";
+  const payload = {
+    access_token: token({ exp: 2_000_000_000, "https://api.openai.com/profile": { email: "profile@example.invalid" } }),
+    id_token: token({ exp: 1_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "one" } }),
+    refresh_token: "r",
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json(payload));
+  const input = { codeVerifier: "verifier", code: "abc" };
+  const result = await completeCodexOAuth(input);
+  assert.equal(result.email, "profile@example.invalid");
+  assert.equal(result.accountId, "one");
+  assert.equal(result.expiresAt, new Date(2_000_000_000_000).toISOString());
+  payload.access_token = "opaque";
+  assert.equal((await completeCodexOAuth(input)).expiresAt, undefined);
+  payload.refresh_token = "";
+  await assert.rejects(completeCodexOAuth(input), /refresh_token/);
 });

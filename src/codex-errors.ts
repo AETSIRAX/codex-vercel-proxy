@@ -1,6 +1,6 @@
 import { isUsageLimitErrorType } from "./rate-limits.js";
 import type { JsonObject } from "./types.js";
-import { errorResponse, isRecord, stringValue } from "./utils.js";
+import { isRecord, jsonResponse, stringValue } from "./utils.js";
 
 export interface ResponseStreamError {
   code: string;
@@ -9,6 +9,7 @@ export interface ResponseStreamError {
   status: number;
   retryAfterSeconds?: number;
   credentialFailure: boolean;
+  partial?: JsonObject;
 }
 
 const FLEX_UNAVAILABLE_CODE = "flex_unavailable";
@@ -20,6 +21,18 @@ const INTERRUPTED_INCOMPLETE_REASON = "interrupted";
 // Request rejections and capacity errors apply to the request itself. Use the
 // same classification for HTTP replies and errors inside a Responses stream.
 const NON_CREDENTIAL_ERROR_STATUSES = new Map([
+  ["request_authorization_denied", 403],
+  ["codex_workspace_access_denied", 403],
+  ["invalid_workspace_selected", 403],
+  ["workspace_access_denied", 403],
+  ["workspace_access_restricted", 403],
+  ["workspace_disabled", 403],
+  ["unsupported_value", 400],
+  ["invalid_request_error", 400],
+  ["content_filter", 400],
+  ["route_rate_limit_exceeded", 429],
+  ["api_key_spend_limit_exceeded", 429],
+  ["spend_limit_reached", 429],
   ["access_program_not_enabled", 403],
   ["audio_too_large", 400],
   ["audio_too_short", 400],
@@ -68,7 +81,7 @@ const RESPONSE_METADATA_HEADERS = [
 ];
 
 export function isNonCredentialErrorCode(code: string | undefined): boolean {
-  return code !== undefined && NON_CREDENTIAL_ERROR_STATUSES.has(code);
+  return code !== undefined && (NON_CREDENTIAL_ERROR_STATUSES.has(code) || QUOTA_EXCEEDED_ERROR_CODES.has(code));
 }
 
 export function incompleteResponseReason(event: JsonObject): string | undefined {
@@ -80,36 +93,71 @@ export function incompleteResponseReason(event: JsonObject): string | undefined 
   return stringValue(details?.reason) ?? "unknown";
 }
 
-// response.completed, or a response.incomplete the upstream interrupted.
+// Only account-specific usage limits and rejected access tokens affect the pool.
+export function isCredentialFailure(status: number, code?: string, errorType?: string): boolean {
+  if (isNonCredentialErrorCode(code) || isNonCredentialErrorCode(errorType)) return false;
+  return status === 401 || (status === 429 && (isUsageLimitErrorType(code) || isUsageLimitErrorType(errorType)));
+}
+
+function validCompletion(event: JsonObject): boolean {
+  const response = event.response;
+  if (!isRecord(response) || !stringValue(response.id)) return false;
+  if (response.output != null && !Array.isArray(response.output)) return false;
+  if (response.status != null && response.status !== (event.type === "response.completed" ? "completed" : "incomplete")) {
+    return false;
+  }
+  if (response.end_turn != null && typeof response.end_turn !== "boolean") return false;
+  const usage = response.usage;
+  if (usage == null) return true;
+  if (!isRecord(usage)) return false;
+  const count = (value: unknown): boolean => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const input = usage.input_tokens_details;
+  const output = usage.output_tokens_details;
+  const units = usage.codex_rollout_budget_units;
+  return count(usage.input_tokens) && count(usage.output_tokens) && count(usage.total_tokens)
+    && (input == null || (isRecord(input) && count(input.cached_tokens)
+      && (input.cache_write_tokens === undefined || count(input.cache_write_tokens))))
+    && (output == null || (isRecord(output) && count(output.reasoning_tokens)))
+    && (units == null || (typeof units === "number" && Number.isFinite(units) && units >= 0));
+}
+
 export function isResponseCompletionEvent(event: JsonObject): boolean {
-  return event.type === "response.completed" || incompleteResponseReason(event) === INTERRUPTED_INCOMPLETE_REASON;
+  return (event.type === "response.completed" || incompleteResponseReason(event) === INTERRUPTED_INCOMPLETE_REASON)
+    && validCompletion(event);
 }
 
 export function responseStreamError(event: JsonObject, headers?: Headers): ResponseStreamError | undefined {
   if (event.type === "error") {
-    const error = parseStreamFailure(isRecord(event.error) ? event.error : event, headers);
+    const error = parseStreamFailure(isRecord(event.error) ? event.error : event, headers, event.headers);
     // Unrecognized generic events can still be followed by a terminal event.
     return error.status !== 502 ? error : undefined;
   }
   if (event.type === "response.failed") {
     const response = isRecord(event.response) ? event.response : undefined;
-    return parseStreamFailure(isRecord(response?.error) ? response.error : undefined, headers);
+    return parseStreamFailure(isRecord(response?.error) ? response.error : undefined, headers, event.headers);
   }
   const reason = incompleteResponseReason(event);
   if (reason !== undefined && reason !== INTERRUPTED_INCOMPLETE_REASON) {
     return {
-      code: "response_incomplete",
+      code: reason === "content_filter" ? "content_filter" : "response_incomplete",
+      partial: isRecord(event.response) ? event.response : undefined,
       message: `Incomplete response returned, reason: ${reason}`,
-      status: 502,
+      status: reason === "content_filter" ? 400 : 502,
       credentialFailure: false,
+    };
+  }
+  if ((event.type === "response.completed" || reason === INTERRUPTED_INCOMPLETE_REASON) && !validCompletion(event)) {
+    return {
+      code: "bad_upstream_response", message: "invalid upstream terminal response", status: 502, credentialFailure: false,
     };
   }
   return undefined;
 }
 
-function parseStreamFailure(error: Record<string, unknown> | undefined, headers?: Headers): ResponseStreamError {
-  const code = stringValue(error?.code) ?? "response_failed";
+function parseStreamFailure(error: Record<string, unknown> | undefined, headers?: Headers, eventHeaders?: unknown): ResponseStreamError {
   const errorType = stringValue(error?.type);
+  const code = stringValue(error?.code) ?? (errorType !== "error" ? errorType : undefined) ?? "response_failed";
+  const status = responseErrorStatus(code, errorType);
   const fallbackMessage = code === FLEX_UNAVAILABLE_CODE ? FLEX_UNAVAILABLE_MESSAGE : code;
   const fallback = code === "response_failed" ? "response.failed event received" : fallbackMessage;
   const message = stringValue(error?.message) ?? fallback;
@@ -117,24 +165,25 @@ function parseStreamFailure(error: Record<string, unknown> | undefined, headers?
     code,
     errorType,
     message,
-    status: responseErrorStatus(code, errorType),
+    status,
     retryAfterSeconds:
       retryAfterFromEventHeaders(error?.headers) ??
+      retryAfterFromEventHeaders(eventHeaders) ??
       parseRetryAfterSeconds(headers?.get("retry-after")) ??
       (RATE_LIMIT_ERROR_CODES.has(code) ? parseRetryAfterFromMessage(message) : undefined),
-    credentialFailure: !isNonCredentialErrorCode(code),
+    credentialFailure: isCredentialFailure(status, code, errorType),
   };
 }
 
 export function responseErrorStatus(code: string, errorType: string | undefined): number {
-  const status = NON_CREDENTIAL_ERROR_STATUSES.get(code);
+  const status = NON_CREDENTIAL_ERROR_STATUSES.get(code) ?? NON_CREDENTIAL_ERROR_STATUSES.get(errorType ?? "");
   if (status !== undefined) {
     return status;
   }
   if (
     isUsageLimitErrorType(errorType) ||
     isUsageLimitErrorType(code) ||
-    errorType === "insufficient_quota" ||
+    QUOTA_EXCEEDED_ERROR_CODES.has(errorType ?? "") ||
     QUOTA_EXCEEDED_ERROR_CODES.has(code) ||
     RATE_LIMIT_ERROR_CODES.has(code)
   ) {
@@ -144,7 +193,10 @@ export function responseErrorStatus(code: string, errorType: string | undefined)
 }
 
 export function streamErrorResponse(error: ResponseStreamError): Response {
-  const response = errorResponse(error.status, error.message, error.code);
+  const response = jsonResponse({
+    error: { message: error.message, type: error.errorType ?? "upstream_error", code: error.code },
+    response: error.partial,
+  }, { status: error.status });
   if (error.retryAfterSeconds !== undefined) {
     // Retry-After delay seconds must be an integer.
     response.headers.set("Retry-After", String(Math.ceil(error.retryAfterSeconds)));

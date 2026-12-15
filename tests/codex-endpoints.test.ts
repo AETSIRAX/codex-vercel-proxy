@@ -98,7 +98,7 @@ test("codex JSON endpoint headers apply the verified default client identity", (
 
   // The proxy generates a fallback User-Agent and only forwards an explicit Version.
   assert.equal(headers.has("version"), false);
-  assert.equal(headers.get("user-agent"), "codex_cli_rs/0.170.0");
+  assert.equal(headers.get("user-agent"), "codex_cli_rs/0.177.3");
   assert.equal(headers.get("content-type"), "application/json");
 });
 

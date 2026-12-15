@@ -1,7 +1,9 @@
 import { sha256Hex, stringValue } from "./utils.js";
 
-export function resolveCodexCredentialAffinityKey(request: Request): string | undefined {
-  return stringValue(request.headers.get("session-id")) ?? stringValue(request.headers.get("thread-id"));
+export function resolveCodexCredentialAffinityKey(request: Request, promptCacheKey?: string): string | undefined {
+  return stringValue(request.headers.get("session-id"))
+    ?? stringValue(request.headers.get("thread-id"))
+    ?? stringValue(promptCacheKey);
 }
 
 export async function rankCredentialIdsByAffinity(affinityKey: string, credentialIds: string[]): Promise<string[]> {

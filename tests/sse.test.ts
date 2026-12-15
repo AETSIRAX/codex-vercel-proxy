@@ -43,3 +43,26 @@ test("cancelling the reader ends the loop like a normal EOF", async () => {
   assert.deepEqual(seen.slice(0, 2), ['{"n":1}', '{"n":2}']);
   assert.ok(seen.length <= 3);
 });
+
+test("breaking on a terminal event cancels unread bytes and releases the reader", async () => {
+  let cancelled = false;
+  const upstream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode("data: complete\n\n")); },
+    cancel() { cancelled = true; },
+  });
+  for await (const event of readSseData(upstream)) {
+    assert.equal(event.data, "complete");
+    break;
+  }
+  assert.equal(cancelled, true);
+  assert.equal(upstream.locked, false);
+});
+
+test("an idle reader times out and cancels the upstream body", async () => {
+  let cancelled = false;
+  const upstream = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+  const events = readSseDataFromReader(upstream.getReader(), undefined, 10);
+  await assert.rejects(events.next(), { name: "TimeoutError" });
+  assert.equal(cancelled, true);
+  assert.equal(upstream.locked, false);
+});
